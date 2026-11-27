@@ -88,13 +88,19 @@ from app.services.chat.narration import describe_result
 from app.services.chat.non_data_handlers import (
     LlmReply,
     app_help_reply,
+    approved_definition_terms,
     definition_from_metadata,
     general_chat_reply,
     general_knowledge_reply,
     no_documents_reply,
 )
 from app.services.chat.pipeline import TurnPlan, plan_turn
-from app.services.chat.pre_plan import early_route, plan_with_rewrites, run_pre_plan
+from app.services.chat.pre_plan import (
+    early_route,
+    plan_with_rewrites,
+    requires_linked_analysis,
+    run_pre_plan,
+)
 from app.services.chat.profiler import PROFILER, QueryProfile
 from app.services.chat.query_cache import QUERY_CACHE, CachedAnswer
 from app.services.chat.query_router import (
@@ -1117,6 +1123,10 @@ class ChatService:
                         pending=True,
                     )
                 elif request and request.outcome == "definition":
+                    if session_memory.typed_request:
+                        session_memory.typed_request = {**session_memory.typed_request, "pending": None}
+                    clear_pending(session_memory)
+                    await self._save_session_memory(conversation, session_memory)
                     narrative = "\n\n".join(
                         definition_from_metadata(t, semantic_pack, self._industry)
                         for t in request.definition_terms
@@ -1361,6 +1371,29 @@ class ChatService:
             except Exception:
                 logger.warning("Semantic pack unavailable; using fallback hints", exc_info=True)
                 semantic_pack = None
+            if self._industry == Industry.AUTOMOTIVE:
+                terms = approved_definition_terms(raw_question, semantic_pack)
+                if terms:
+                    clear_pending(session_memory)
+                    await self._save_session_memory(conversation, session_memory)
+                    definition = "\n\n".join(
+                        definition_from_metadata(term, semantic_pack, self._industry) for term in terms
+                    )
+                    async for frame in finish_without_sql(
+                        path="definition",
+                        narrative=definition + "\nSource: approved semantic model and business glossary.",
+                    ):
+                        yield frame
+                    return
+                if requires_linked_analysis(raw_question):
+                    clear_pending(session_memory)
+                    await self._save_session_memory(conversation, session_memory)
+                    async for frame in finish_without_sql(
+                        path="dependent_unavailable",
+                        narrative="This question needs linked analysis, which is unavailable in the current Chat workflow. No analytical query ran.",
+                    ):
+                        yield frame
+                    return
             try:
                 value_dictionary = await get_value_dictionary(
                     self._analytics,
@@ -1732,12 +1765,17 @@ class ChatService:
         if turn.clarification is not None or plan is None:
             clar = turn.clarification
             assert clar is not None
-            set_pending_clarification(
-                session_memory,
-                original_question=question,
-                clarifies=clar.message,
-                options=clar.options,
-            )
+            if self._industry == Industry.AUTOMOTIVE and clar.kind == "unsupported":
+                # A capability refusal is terminal, not a missing slot. Do not
+                # contaminate the next question with the rejected request.
+                clear_pending(session_memory)
+            else:
+                set_pending_clarification(
+                    session_memory,
+                    original_question=question,
+                    clarifies=clar.message,
+                    options=clar.options,
+                )
             await self._save_session_memory(conversation, session_memory)
             options = clar.options or interpretation_options(
                 plan, industry=self._industry, question=question
@@ -1855,6 +1893,9 @@ class ChatService:
                 yield _sse("chart", cached.chart)
             meta = {
                 **cached.meta,
+                "executionMode": "legacy",
+                "responseKind": response_kind(cached.path, sql=bool(cached.sql), rows=len(cached.rows)),
+                "runId": str(history_id),
                 "cacheHit": True,
                 "timings": timings.to_dict(),
                 "route": decision.route,
@@ -2502,6 +2543,10 @@ class ChatService:
             "llmRuntime": self._llm_runtime_meta(),
         }
         meta_payload["executionMode"] = "typed" if typed_mode else "legacy"
+        meta_payload["responseKind"] = response_kind(
+            path, sql=bool(sql_text), rows=len(rows), failed=bool(execution_error)
+        )
+        meta_payload["runId"] = str(history_id)
         if typed and typed.compiled:
             narration_ms = int((time.perf_counter() - narration_started) * 1000)
             meta_payload["responseKind"] = response_kind(

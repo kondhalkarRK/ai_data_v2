@@ -14,6 +14,7 @@ from app.core.config import Industry, Settings
 from app.core.exceptions import AuthorizationError
 from app.schemas.semantic import SemanticPackResponse
 from app.services.chat.message_classifier import MessageRoute, classify_message
+from app.services.chat.non_data_handlers import approved_definition_terms
 from app.services.chat.pipeline import TurnPlan
 from app.services.chat.question_understanding import ExtractedFilter, QuestionPlan
 from app.services.chat.request_compiler import CompiledRequest, TypedCompileError, compile_request
@@ -24,6 +25,7 @@ from app.services.chat.request_context import (
     build_request_context,
     pack_fingerprint,
 )
+from app.services.chat.request_contract import InterpretedRequest
 from app.services.chat.request_dates import RequestClarificationError, business_today
 from app.services.chat.request_interpreter import (
     InterpretationInput,
@@ -139,6 +141,17 @@ async def prepare_typed_request(
             question, principal, context, user.full_name, cancel_requested
         ),
     )
+    # A model proposal cannot turn an unambiguous approved definition into a
+    # data query. Preserve its call usage and resolve the business meaning locally.
+    terms = approved_definition_terms(question, pack)
+    if terms and result.status not in {"denied", "disabled"}:
+        result.request = InterpretedRequest(
+            outcome="definition",
+            summary="Approved business definition",
+            definition_terms=list(terms),
+        )
+        result.status, result.routes = "ready", ["glossary"]
+        result.reason = "Standalone definition resolved against approved business metadata."
     if result.request and result.request.outcome == "documents" and result.status == "partial":
         request = result.request
         supported = next(

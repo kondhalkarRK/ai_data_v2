@@ -1,6 +1,6 @@
 """Office-only HTTP capture/comparison. Prompts for password; never stores answers/SQL.
 
-Uses the real authenticated ask-sync endpoint. Questions can consume quota/model
+Uses the real authenticated synchronous or streaming endpoint. Questions can consume quota/model
 tokens and report questions create unsaved application reports. No automatic rollout.
 """
 
@@ -44,6 +44,52 @@ def validate_url(value):
     return value.rstrip("/")
 
 
+def response_events(response, *, streaming=False):
+    """Read actual wire frames; an interrupted response cannot count as acceptance.
+
+    This deliberately does not retry: retrying a report request may create a second
+    draft and would hide the original failure and its model usage.
+    """
+    if not streaming:
+        events = json.load(response)["events"]
+    else:
+        if response.headers.get_content_type() != "text/event-stream":
+            raise ValueError("Expected an SSE response")
+        events, event, data = [], "message", []
+
+        def flush():
+            if data:
+                payload = json.loads("\n".join(data))
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid SSE payload")
+                events.append({"event": event, "data": payload})
+
+        for raw in response:
+            line = raw.decode("utf-8").rstrip("\r\n")
+            if not line:
+                flush()
+                event, data = "message", []
+            elif not line.startswith(":"):
+                field, _, value = line.partition(":")
+                value = value.removeprefix(" ")
+                if field == "event":
+                    event = value
+                elif field == "data":
+                    data.append(value)
+        # SSE dispatches only blank-line-terminated frames. A truncated final
+        # frame (including a partially received done event) must not be scored.
+    if not isinstance(events, list) or any(
+        not isinstance(e, dict)
+        or not isinstance(e.get("event"), str)
+        or not isinstance(e.get("data"), dict)
+        for e in events
+    ):
+        raise ValueError("Invalid Chat events")
+    if not any(e["event"] in {"done", "error", "cancelled"} for e in events):
+        raise ValueError("Chat ended without a terminal event")
+    return events
+
+
 def equal(actual, expected):
     if isinstance(expected, bool) or expected is None:
         return actual is expected
@@ -70,7 +116,7 @@ def equal(actual, expected):
 
 def _inspect_flat(events, expected=None):
     """Score route and numerical result independently. Missing gold is unreviewed."""
-    meta = next((e["data"] for e in events if e["event"] == "meta"), {})
+    meta = next((e["data"] for e in reversed(events) if e["event"] == "meta"), {})
     rows = next((e["data"].get("rows", []) for e in events if e["event"] == "rows"), [])
     columns = next(
         (e["data"].get("columns", []) for e in events if e["event"] == "columns"), []
@@ -320,7 +366,7 @@ def _human_reference(expected):
 
 def inspect(events, expected=None):
     """Score complete dependent evidence; flat Chat retains its existing evaluator."""
-    meta = next((e["data"] for e in events if e["event"] == "meta"), {})
+    meta = next((e["data"] for e in reversed(events) if e["event"] == "meta"), {})
     expected = expected or {}
     execution = meta.get("analyticalExecution") or {}
     if (
@@ -650,11 +696,12 @@ def compare(before, after):
     keys = ("caseHash", "datasetLabel", "expectedModel", "goldHash", "principalHash")
     if (
         not before.get("principalHash")
+        or before.get("transport", "sync") != after.get("transport", "sync")
         or any(before.get(key) != after.get(key) for key in keys)
         or not before.get("datasetLabel")
     ):
         raise ValueError(
-            "Cases, dataset label, expected model and gold file must match."
+            "Cases, dataset label, expected model, gold file and transport must match."
         )
     dependent_pair = (before.get("label"), after.get("label")) == (
         "typed-baseline",
@@ -753,7 +800,7 @@ def capture(args):
     jar = CookieJar()
     opener = request.build_opener(request.HTTPCookieProcessor(jar), NoRedirect())
 
-    def post(path, body):
+    def post(path, body, *, chat=False):
         csrf = next((c.value for c in jar if c.name == "nql_csrf"), "")
         req = request.Request(
             base + path,
@@ -766,8 +813,11 @@ def capture(args):
             },
         )
         with opener.open(req, timeout=180) as response:
+            if chat:
+                return response_events(response, streaming=transport == "stream")
             return json.load(response)
 
+    transport = getattr(args, "transport", "sync")
     session = post(
         "/api/v1/auth/login",
         {
@@ -780,6 +830,7 @@ def capture(args):
             {key: session["user"].get(key) for key in ("id", "role", "regionAccess")}
         ),
         "label": args.mode,
+        "transport": transport,
         "warehouseRevision": getattr(args, "warehouse_revision", None),
         "datasetLabel": args.dataset_label,
         "expectedModel": args.expected_model,
@@ -792,16 +843,16 @@ def capture(args):
         started = time.perf_counter()
         group = case.get("conversation", case["id"])
         try:
-            payload = post(
-                "/api/v1/chat/ask-sync",
+            events = post(
+                "/api/v1/chat/ask" if transport == "stream" else "/api/v1/chat/ask-sync",
                 {
                     "question": case["question"],
                     "conversationId": conversations.get(group),
                     "webRetrieval": False,
                     "useDocuments": False,
                 },
+                chat=True,
             )
-            events = payload["events"]
             expected = {"route": case["route"]} if case.get("route") else {}
             expected.update(gold.get(case["id"]) or {})
             row = inspect(events, expected)
@@ -847,6 +898,7 @@ def main():
     live.add_argument("--gold")
     live.add_argument("--warehouse-revision")
     live.add_argument("--csrf-header", default="X-CSRF-Token")
+    live.add_argument("--transport", choices=("sync", "stream"), default="sync")
     paired = sub.add_parser("compare")
     paired.add_argument("--legacy", required=True)
     paired.add_argument("--typed", required=True)

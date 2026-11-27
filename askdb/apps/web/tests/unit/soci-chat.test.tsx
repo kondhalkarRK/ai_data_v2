@@ -89,6 +89,41 @@ it("renders Scio as one word and derives greetings only from the authenticated n
   expect(chatGreeting(null)).toBe("Hi there.");
 });
 
+it("keeps a new definition conversational after analysis in both layouts", async () => {
+  const previous = analyticalMessage();
+  mocks.post.mockResolvedValueOnce({ events: [
+    { event: "meta", data: previous.meta },
+    { event: "token", data: { token: previous.narrative } },
+    { event: "done", data: { historyId: previous.historyId, conversationId: "conversation-1" } },
+  ] }).mockResolvedValueOnce({ events: [
+    { event: "meta", data: { responseKind: "definition", executionMode: "typed", groundedOn: ["Business Glossary"] } },
+    { event: "token", data: { token: "Revenue means the approved total vehicle sales value." } },
+    { event: "done", data: { historyId: "definition-2", conversationId: "conversation-1" } },
+  ] });
+  const e = setup();
+  await e.user.type(screen.getByRole("textbox"), "Highest region then models{Enter}");
+  await screen.findByRole("region", { name: "Multi-step analysis" });
+  await e.user.type(screen.getByRole("textbox"), "How is revenue defined?{Enter}");
+  await screen.findByText("Revenue means the approved total vehicle sales value.");
+  const check = () => {
+    const replies = screen.getAllByRole("article", { name: "Assistant response" });
+    const answer = within(replies[replies.length - 1]!);
+    expect(answer.getByText("Revenue means the approved total vehicle sales value.")).toBeVisible();
+    expect(answer.queryByRole("table")).not.toBeInTheDocument();
+    expect(answer.queryByRole("region", { name: "Multi-step analysis" })).not.toBeInTheDocument();
+    expect(answer.queryByText("Narration")).not.toBeInTheDocument();
+    return answer;
+  };
+  await e.user.click(check().getByRole("button", { name: "How Scio handled this" }));
+  const info = screen.getByRole("dialog", { name: "How Scio handled this" });
+  expect(within(info).getByText("Structured")).toBeVisible();
+  expect(within(info).queryByText("View SQL")).not.toBeInTheDocument();
+  await e.user.keyboard("{Escape}");
+  await e.user.click(screen.getByRole("button", { name: "New" }));
+  check();
+  expect(mocks.post).toHaveBeenCalledTimes(2);
+});
+
 it("shares conversation, draft, mode choices and ratings across layouts", async () => {
   const e = setup();
   expect(await screen.findByText("Hi, Anita")).toBeInTheDocument();

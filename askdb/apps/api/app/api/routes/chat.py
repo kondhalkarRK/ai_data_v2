@@ -60,7 +60,7 @@ from app.services.governance import (
     record_question_usage,
     sync_llm_config,
 )
-from app.services.llm import circuit_stats, model_catalog
+from app.services.llm import circuit_stats, llm_configured, model_catalog
 from app.services.security.region_scope import forbidden_zones
 
 logger = logging.getLogger(__name__)
@@ -171,6 +171,35 @@ AnalyticsConnection = Annotated[AsyncConnection, Depends(get_scoped_analytics)]
 
 class RoutePreviewRequest(ContractModel):
     question: str = Field(min_length=1, max_length=4000)
+
+
+@router.get("/chat/runtime-status")
+async def chat_runtime_status(
+    user: RequireAdmin,
+    industry: ActiveIndustry,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+):
+    """Effective process settings, without secrets or provider/warehouse probes."""
+    typed = industry == Industry.AUTOMOTIVE and settings.chat_typed_execution_enabled
+    return {
+        "industry": industry.value,
+        "executionMode": "typed" if typed else "legacy",
+        "flags": {
+            "typedExecution": settings.chat_typed_execution_enabled,
+            "dependentAnalysis": settings.chat_dependent_analysis_enabled,
+            "routingPreview": settings.chat_request_preview_enabled,
+            "legacyStructuredClassifier": settings.chat_structured_classifier_enabled,
+            "generalKnowledge": settings.chat_general_knowledge_enabled,
+            "askBI": settings.ask_me_askbi_enabled,
+        },
+        "dependentExecutorActive": typed and settings.chat_dependent_analysis_enabled,
+        "completePeriodEvidence": "Not integrated into normal Chat; affected investigations are gated.",
+        "providerConfigured": llm_configured(settings),
+        "providerConnectivityTested": False,
+        "warehouseConnectivityTested": False,
+        "restartRequiredAfterEnvChange": True,
+        "configurationPriority": "Process environment overrides dotenv. ASKDB_ENV_FILE selects an alternate file; otherwise apps/api/.env overrides root .env.",
+    }
 
 
 @router.post("/chat/route-preview", response_model=RoutePreview)

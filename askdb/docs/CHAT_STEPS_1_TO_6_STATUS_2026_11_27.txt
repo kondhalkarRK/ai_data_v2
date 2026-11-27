@@ -1,0 +1,93 @@
+SCIO AI CHAT - STEPS 1 TO 6
+27 November 2026
+Workspace: E:\ai_data_rag\ai_data_v2\askdb
+Branch: main. No new branch created. Actual .env and office databases unchanged.
+
+1. EFFECTIVE WORKFLOW AND CONFIGURATION
+Implemented: authenticated admin runtime-status endpoint shows the effective
+engine, relevant flags and configuration priority without exposing credentials.
+It explicitly distinguishes configured provider settings from verified health.
+Confirmed here: typed=false, dependent=false, providerConfigured=false; no local
+listener on ports 8000, 8001 or 5432. These are this laptop's results, not office
+results. No new migration, package installation or database creation is required.
+
+2. CONVERSATION STATE
+Implemented: unsupported requests do not become pending Automotive clarifications.
+New topics and non-data interruptions clear pending state. Short slot answers
+retain the pending request. Approved definitions clear pending state, including
+persisted state when switching engines. Confirmed analytical scope remains
+available to explicit follow-ups. HTTP tests exercise persisted conversation state.
+
+3. ROUTING
+Implemented: standalone approved glossary questions return definitions directly.
+The server corrects an incorrect analytical proposal for an unambiguous approved
+definition without a second model call. Definitions do not run analytical SQL.
+Legacy mode refuses detected linked-analysis shapes instead of silently flattening
+them. Existing typed routing and report/document gates remain in place.
+This does not guarantee every real provider interpretation is correct.
+
+4. QUESTION COVERAGE AND VERIFIED EXECUTION
+Retained: the expressive typed contract, approved measure/formula/join compiler,
+regional enforcement, coverage validation and dependent-analysis checks.
+Added executed-SQL HTTP acceptance for multiple measures across dealer/region/model
+joins, exclusions, verified zero and empty results, using separately written
+reference SQL. Both streaming and synchronous endpoints are exercised, with one
+fixture model interpretation per ordinary analytical request.
+Existing compiler tests cover other supported comparisons/windows and guardrails.
+Unsupported shapes remain explicit outcomes, not guessed answers.
+
+OPEN IMPLEMENTATION DEPENDENCY: no authoritative scoped load-status source exists
+in the current normal Chat integration. Complete-period investigations stay gated.
+Neither MAX(date), calendar closure nor trust scores prove load completeness.
+To connect this safely, a data owner must identify the authoritative source,
+its scope keys, revision, verified loaded date coverage and refresh/revocation
+behaviour. No source or loaded-data certification was fabricated.
+
+5. ANSWER AND UI CONSISTENCY
+Implemented: successful legacy responses and cache hits include the actual
+response kind and current run ID. Both layouts keep definitions conversational
+without old tables, SQL or Narration panels. The info panel identifies the engine.
+New HTTP cases check the SQL event and returned rows even for empty results.
+Existing shared UI tests cover multi-column comparisons, null versus zero,
+dependent steps, report identity, ratings and saved responses.
+Component/transport checks are not actual office browser acceptance.
+
+6. END-TO-END ACCEPTANCE
+Implemented locally: the private acceptance runner supports both sync and streaming
+Chat, uses final metadata, preserves conversation IDs, rejects truncated/malformed
+responses, records terminal errors, never retries charged requests automatically,
+and excludes mixed transports from model performance comparisons.
+Tests exercise the wire parser AND capture orchestration, including interruption,
+conversation continuation and keeping passwords/questions/results out of output.
+Use --transport sync (default) or --transport stream, with separate output files.
+See DEPENDENT_ANALYSIS_BATCH_4_OFFICE_STEPS.txt for the existing office process.
+
+LIVE ACCEPTANCE REMAINS PENDING:
+- Office API, actual approved provider and PostgreSQL are unavailable here.
+- Human-reviewed reference SQL and unseen questions are to be supplied later,
+  as already agreed. Implementation fixtures are not independent holdouts.
+- Native PostgreSQL checks require the explicitly opted-in disposable test DB.
+- Actual desktop/mobile browser and provider latency/token comparison remain live
+  checks; local fixture outputs cannot establish real-language answer accuracy.
+- Strict DDL-only cloud disclosure is not implemented: interpretation context can
+  include the user question, approved glossary and scoped entity candidate values.
+  Dependent factual narration is local; that alone does not make all Chat DDL-only.
+
+No claim is made that all six steps have passed live acceptance. Code and local
+verification can be finished here; the external inputs above cannot be substituted
+with invented evidence or by merely turning on feature flags.
+
+VALIDATION RESULTS
+- Expanded HTTP/service/state/compiler test file: 14 passed. The main conversation
+  matrix now submits 26 question messages across both transports; the separate
+  engine-switch test adds one persisted-state check. Model replies are fixtures.
+- Acceptance runner: 26 passed, including both wire formats and simulated capture
+  orchestration. No office API was contacted by these runner tests.
+- Chat frontend: 44 passed across the shared shell, New Chat helpers, analytical
+  rendering, compact data answers and SSE. These are component/unit tests.
+- TypeScript, selected ESLint, selected Python Ruff/name/import checks, Python
+  compilation and git diff --check passed. Existing dependency warnings remain.
+- Full API regression suite finished successfully (exit code 0), with no failures.
+  Seven native PostgreSQL checks were skipped explicitly because that test server
+  is not configured. The final focused runner rerun also includes its two new
+  capture-orchestration cases. Native PostgreSQL acceptance remains pending.

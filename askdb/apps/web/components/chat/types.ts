@@ -171,6 +171,7 @@ export interface ResultProfile {
 }
 
 export interface ResponseMeta {
+  executionMode?: "typed" | "legacy";
   analyticalExecution?: AnalyticalExecution;
   analyticalPlan?: AnalyticalPlanSnapshot;
   analyticalPresentation?: AnalyticalPresentation | null;

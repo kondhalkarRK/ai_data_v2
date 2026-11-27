@@ -159,6 +159,21 @@ Restart the API. Keep all other conditions identical. Then run:
 
 8. COMPARE AND REVIEW
 
+Streaming coverage (added 27 November): capture accepts --transport sync or
+--transport stream. Sync remains the default. For streaming, repeat each matched
+baseline/candidate capture command above with --transport stream and DIFFERENT
+output files, such as baseline-stream.json and candidate-stream.json. Each repeat
+submits real questions and can consume provider tokens and quota; report questions
+can create drafts again. Do not overwrite the sync captures.
+
+Compare baseline-stream.json with candidate-stream.json separately using the same
+compare command and a separate comparison-stream.json output. Model performance
+comparisons reject mixed transports. Streaming latency is full HTTP completion
+time, not first-token latency. Broken/malformed streams and missing terminal events
+are recorded as transport failures; the runner never automatically retries them.
+Sync responses must also include a terminal event. Error/cancelled outcomes are
+retained for scoring as failures, not mistaken for a successful completed answer.
+
   .\apps\api\.venv\Scripts\python.exe scripts/chat_acceptance.py compare --legacy data/staging/dependent-acceptance/baseline.json --typed data/staging/dependent-acceptance/candidate.json --output data/staging/dependent-acceptance/comparison.json
 
 The existing option/field names legacy/typed are retained for compatibility; the

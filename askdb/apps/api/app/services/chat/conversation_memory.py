@@ -14,6 +14,7 @@ Does not store raw SQL or result rows in memory.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from copy import deepcopy
@@ -33,6 +34,7 @@ from app.services.chat.question_understanding import QuestionPlan
 from app.services.security.region_scope import RegionScope, forbidden_zones
 
 MEMORY_VERSION = 1
+logger = logging.getLogger(__name__)
 
 # Explicit refresh cues only — bare "latest" (e.g. "latest quarter") is not a cache bypass.
 _REFRESH = re.compile(
@@ -214,7 +216,9 @@ class SessionMemory:
             analytical=AnalyticalContext.from_dict(raw["analytical"])
             if raw.get("analytical")
             else None,
-            document=DocumentContext.from_dict(raw.get("document") or raw.get("lastDocumentContext")),
+            document=DocumentContext.from_dict(
+                raw.get("document") or raw.get("lastDocumentContext")
+            ),
             general_chat_turns=tuple(dict(t) for t in (raw.get("generalChatTurns") or [])),
             recent_turns=tuple(dict(t) for t in (raw.get("recentTurns") or [])),
             pending=PendingClarification.from_dict(raw["pending"]) if raw.get("pending") else None,
@@ -233,7 +237,9 @@ def empty_memory(*, user_id: uuid.UUID, conversation_id: uuid.UUID) -> SessionMe
     )
 
 
-def assert_memory_scope(memory: SessionMemory, *, user_id: uuid.UUID, conversation_id: uuid.UUID) -> None:
+def assert_memory_scope(
+    memory: SessionMemory, *, user_id: uuid.UUID, conversation_id: uuid.UUID
+) -> None:
     if memory.user_id != str(user_id) or memory.conversation_id != str(conversation_id):
         raise PermissionError("Conversation memory scope mismatch")
 
@@ -373,11 +379,22 @@ def resolve_incoming_message(
 
 
 def _pending_abandoned(question: str, pending: PendingClarification) -> bool:
-    """Abandon pending only on clearly non-data cues; otherwise complete the clarification."""
+    """Keep slot replies, but never append a fresh question to an old request."""
     q = (question or "").strip()
     ql = q.lower()
     if ql in {o.lower() for o in pending.options}:
         return False
+    if rule_route_interrupts_analytical_context(q, Industry.AUTOMOTIVE):
+        return True
+    # A fresh command/question is not a reply to the old missing slot. This also
+    # repairs persisted pending state left by older unsupported-request handlers.
+    # Bare answers (Revenue, 2026, Last quarter, Only West) retain the old scope.
+    if re.match(
+        r"^(?:(?:please|can you|could you|would you)\s+)*"
+        r"(?:which|why|how|what|compare|find|list|give|create|generate|define|explain|show)\b",
+        ql,
+    ):
+        return True
     if _NON_DATA_PENDING.search(ql):
         return True
     try:
@@ -386,7 +403,7 @@ def _pending_abandoned(question: str, pending: PendingClarification) -> bool:
         if is_out_of_bounds(q, Industry.AUTOMOTIVE) or is_out_of_bounds(q, Industry.INSURANCE):
             return True
     except Exception:
-        pass
+        logger.debug("Pending clarification topic check unavailable")
     return False
 
 

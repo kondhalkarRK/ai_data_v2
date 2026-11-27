@@ -75,8 +75,14 @@ async def _llm(
     # complete_text flags every non-SQL reply with an "empty SQL" error; content is what counts.
     if result.timed_out or result.circuit_open or not text:
         if result.prompt_tokens or result.completion_tokens:
-            return LlmReply("", model, result.prompt_tokens, result.completion_tokens,
-                            latency_ms=latency, used_llm=True)
+            return LlmReply(
+                "",
+                model,
+                result.prompt_tokens,
+                result.completion_tokens,
+                latency_ms=latency,
+                used_llm=True,
+            )
         return None
     estimated = not (result.prompt_tokens or result.completion_tokens)
     return LlmReply(
@@ -118,7 +124,8 @@ async def general_chat_reply(
         if reply is not None:
             fallback.model, fallback.used_llm = reply.model, True
             fallback.prompt_tokens, fallback.completion_tokens = (
-                reply.prompt_tokens, reply.completion_tokens,
+                reply.prompt_tokens,
+                reply.completion_tokens,
             )
         return fallback
     return reply
@@ -139,7 +146,8 @@ async def general_knowledge_reply(
         if reply is not None:
             fallback.model, fallback.used_llm = reply.model, True
             fallback.prompt_tokens, fallback.completion_tokens = (
-                reply.prompt_tokens, reply.completion_tokens,
+                reply.prompt_tokens,
+                reply.completion_tokens,
             )
         return fallback
     reply.text += "\n\n(General knowledge, not from your data.)"
@@ -158,8 +166,13 @@ def no_documents_reply() -> str:
 _TERM_PATTERNS = (
     re.compile(r"what\s+does\s+(?P<a>.+?)\s+mean", re.I),
     re.compile(r"how\s+is\s+(?P<a>.+?)\s+(?:calculated|computed|defined|measured)", re.I),
-    re.compile(r"difference\s+between\s+(?P<a>.+?)\s+and\s+(?P<b>.+?)(?:\s+here|\s+in\b|\?|$)", re.I),
-    re.compile(r"how\s+do\s+i\s+ask\s+about\s+(?P<a>.+?)(?:\s+vs\.?\s+|\s+versus\s+|\s+and\s+)(?P<b>.+?)(?:\?|$)", re.I),
+    re.compile(
+        r"difference\s+between\s+(?P<a>.+?)\s+and\s+(?P<b>.+?)(?:\s+here|\s+in\b|\?|$)", re.I
+    ),
+    re.compile(
+        r"how\s+do\s+i\s+ask\s+about\s+(?P<a>.+?)(?:\s+vs\.?\s+|\s+versus\s+|\s+and\s+)(?P<b>.+?)(?:\?|$)",
+        re.I,
+    ),
     re.compile(r"how\s+do\s+i\s+ask\s+about\s+(?P<a>.+?)(?:\?|$)", re.I),
     re.compile(r"^\s*(?:define|explain)\s+(?P<a>.+?)(?:\?|$)", re.I),
 )
@@ -216,6 +229,34 @@ def definition_from_metadata(term: str, pack: Any | None, industry: Industry) ->
     return _definition_block(term, pack, industry)
 
 
+def approved_definition_terms(question: str, pack: Any | None) -> tuple[str, ...]:
+    """Recognize standalone definitions only when every term is approved locally.
+
+    Full matching prevents a definition fast path from swallowing an analytical
+    clause or a period/filter. Unknown ordinary topics remain with existing routing.
+    """
+    if pack is None:
+        return ()
+    text = (question or "").strip().rstrip("?!.").strip()
+    text = re.sub(r"^please\s+", "", text, flags=re.I)
+    patterns = (
+        r"(?:what is|what's|what are|define|explain)\s+(?:the\s+)?(?P<a>.+)",
+        r"how\s+(?:is|are)\s+(?P<a>.+?)\s+(?:defined|calculated|computed|measured)",
+        r"what\s+does\s+(?P<a>.+?)\s+mean",
+        r"(?:definition|meaning|formula)\s+(?:of|for)\s+(?P<a>.+)",
+        r"(?P<a>.+?)\s+(?:definition|meaning|formula)",
+        r"(?:what is the\s+)?difference between\s+(?P<a>.+?)\s+and\s+(?P<b>.+)",
+    )
+    for pattern in patterns:
+        match = re.fullmatch(pattern, text, flags=re.I)
+        if not match:
+            continue
+        terms = tuple(v.strip() for v in match.groupdict().values() if v)
+        if all(lookup_definition(t, pack) for t in terms):
+            return terms
+    return ()
+
+
 def _measure_labels(pack: Any | None) -> list[str]:
     measures = getattr(getattr(pack, "model", None), "measures", None) or {}
     return [m.display_name for m in measures.values()]
@@ -223,16 +264,15 @@ def _measure_labels(pack: Any | None) -> list[str]:
 
 def _table_labels(pack: Any | None, allowed: dict[str, set[str]]) -> list[str]:
     tables = getattr(getattr(pack, "model", None), "tables", None) or {}
-    labels = [
-        t.display_name for t in tables.values() if str(t.physical_name).lower() in allowed
-    ]
+    labels = [t.display_name for t in tables.values() if str(t.physical_name).lower() in allowed]
     return labels
 
 
 def _region_dimensions(pack: Any | None) -> list[str]:
     dims = getattr(getattr(pack, "model", None), "dimensions", None) or {}
     return [
-        d.display_name for name, d in dims.items()
+        d.display_name
+        for name, d in dims.items()
         if re.search(r"region|zone|state|city|territor", name + " " + d.display_name, re.I)
     ]
 
@@ -260,7 +300,9 @@ def app_help_reply(
         else:
             access = "Your access is limited to: " + ", ".join(scope.zones) + "."
         geo = ", ".join(dims) if dims else "no geographic dimensions"
-        return f"The {industry.value} semantic layer has these geographic dimensions: {geo}. {access}"
+        return (
+            f"The {industry.value} semantic layer has these geographic dimensions: {geo}. {access}"
+        )
 
     if re.search(r"\btables?\b|\bdatasets?\b", low):
         labels = _table_labels(pack, allowed_schema)
