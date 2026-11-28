@@ -1,0 +1,128 @@
+SCIO - COMPLETE-PERIOD INVESTIGATIONS
+Implemented 27-28 November 2026
+
+WHAT HAS CHANGED
+Normal Chat now reads an audited, expiring data-owner approval from the existing
+application database. It describes a continuous, verified Automotive fact_sales
+load interval across ALL regions. It is bound to the current semantic pack and
+configured warehouse/reader identity, without storing connection credentials.
+This is an administrative attestation, not an automatic ETL monitoring system.
+It does not certify itself from MAX(date), row counts, calendar closure or DQ scores.
+No new database, migration, dependency, JWT secret or .env option is required.
+
+ROUTING
+Authenticated/scoped question -> relevant approved semantic/entity context ->
+LLM typed interpretation -> dependency inventory check -> read load approval ->
+review/bind the ordered plan -> compile one governed read-only CTE statement ->
+recheck identity, scope, model and approval -> execute -> recheck approval/access ->
+verify outputs, period observations and reconciliation -> local narration + Chat.
+
+Ordinary questions retain the existing simple path and one interpretation call.
+Compound questions use at most two application model calls, including the inventory
+check. Result rows are not sent to a model by this dependent narration path.
+Greetings and approved definitions keep their existing behaviour.
+
+For the lowest-month question:
+1. Aggregate revenue over the last 12 CLOSED calendar months in permitted scope.
+   The current partial calendar month is excluded; the displayed dates say so.
+2. Select the lowest month, retaining all ties within the safe cohort limit.
+3. Bind the comparison to that selected month and compare the previous month,
+   unless the user supplied another supported baseline. State the baseline.
+4. Rank region/model changes, not their total revenues, and independently reconcile
+   all contributions with the headline change. Keep every step visible.
+
+The approval must cover the entire search window AND the comparison baseline.
+For an ambiguous or unsupported request, clarify or explain the unsupported part.
+A lowest month that is flat or above baseline is NOT described as a revenue dip.
+Missing monthly observations are not silently removed or assumed to be zero.
+The available monthly totals can remain visible, with selection/drill-down marked
+unanswered. Missing baseline evidence produces a partial/unverified explanation.
+
+OFFICE EXECUTION - USE YOUR EXISTING INSTALLATION
+
+1. Pull the reviewed main code and restart your existing API normally.
+   Keep the office database URLs, provider configuration and JWT secret unchanged.
+   Keep CHAT_TYPED_EXECUTION_ENABLED=true and CHAT_DEPENDENT_ANALYSIS_ENABLED=true
+   for controlled testing. CHAT_REQUEST_PREVIEW_ENABLED can remain false.
+
+2. Open PowerShell at YOUR actual askdb folder. No venv activation is required
+   below because every command explicitly uses its existing Python executable.
+
+3. Check the current approval (replace the base URL/port and application login):
+
+   .\apps\api\.venv\Scripts\python.exe scripts/chat_load_completeness.py status --base-url http://localhost:8000 --username YOUR_APPLICATION_LOGIN
+
+   Enter your normal application LOGIN password at the hidden prompt. It is not
+   a database password and is not saved. Use an unrestricted administrator account.
+   active=false initially is expected. This command makes no LLM/warehouse query.
+
+4. VERIFY the actual loaded period before approving anything.
+   Consult the data/load owner or reviewed demo load reconciliation. Confirm all
+   expected source batches and all regions are complete for a continuous interval.
+   Check missing periods, expected volumes, duplicates and required measure fields.
+   Counts or a last sales date alone cannot prove source loads are complete.
+
+   For 27 November 2026, a last-12-closed-month search runs from 2025-11-01 to
+   2026-11-01 exclusive. Its earliest previous-month baseline starts 2025-10-01.
+   ONLY IF those loads are actually verified, an approval covering 2025-10-01
+   through 2026-11-01 exclusive is suitable. This document does not assert that
+   your office data is loaded through October. Do not approve incomplete months
+   merely to make the demo answer. Use an explicit earlier question window instead.
+
+5. Publish your VERIFIED range. Replace ALL placeholders; do not paste them as-is:
+
+   .\apps\api\.venv\Scripts\python.exe scripts/chat_load_completeness.py approve --base-url http://localhost:8000 --username YOUR_APPLICATION_LOGIN --start VERIFIED_START_YYYY-MM-DD --end-exclusive VERIFIED_END_YYYY-MM-DD --evidence-ref "YOUR_REVIEWED_LOAD_TICKET_OR_DEMO_RECONCILIATION_REFERENCE" --hours 24 --confirm-all-regions
+
+   The final flag explicitly attests all-region continuity; it does not run a check.
+   The end date is EXCLUSIVE. 2026-11-01 means loaded through 31 October inclusive.
+   Future coverage is rejected. Approval lasts 24 hours by default (maximum 168).
+   Dates, reference, approving user, revision and expiry are audited in app_settings
+   and admin_audit. Do not put credentials, PII or connection URLs in evidence-ref.
+   The script uses normal authenticated admin API + CSRF protection and no retries.
+   Do not commit .env, private evidence or captures. No warehouse write is made.
+
+6. Re-run the status command. Confirm active=true, correct dates and expiry.
+   No API restart is needed for approval changes: reads are not process-cached.
+   The requested office cutoff is 31 October 2026, represented by end-exclusive
+   2026-11-01. Publish the verified range on the OFFICE API; no office approval
+   was created by editing this document. Investigation responses will say:
+   "Data confirmed complete through 31 October 2026 (approved from ...)."
+   The analyzed period is shown separately. The note comes from the actual active
+   approval, not a hardcoded date, and is saved with the response for history.
+
+7. In a new conversation, test:
+   Which month in the last 12 months had the lowest revenue, and which region and
+   model contributed most to that dip?
+   Check monthly totals, selected month, baseline, region/model changes, independent
+   reconciliation, View SQL, scope and all step outputs in both Chat layouts.
+   Compare the results with reviewed SQL on the SAME warehouse revision. Synthetic
+   model replies and local SQLite execution are not live office acceptance.
+
+8. Before a reload, correction, backfill, deletion or source change affecting that
+   approved interval, REVOKE it first:
+
+   .\apps\api\.venv\Scripts\python.exe scripts/chat_load_completeness.py revoke --base-url http://localhost:8000 --username YOUR_APPLICATION_LOGIN
+
+   Revoke, perform the load, validate and publish a fresh approval. Changing a
+   warehouse target/reader or semantic pack invalidates old approval automatically.
+   A new revision, expiry or revocation during a running investigation prevents
+   its results from being published. Ordinary simple Chat is not disabled.
+
+9. For a future daily ETL, have the approved loader use the same authenticated
+   lifecycle: revoke before modifying approved data, reconcile, then publish a new
+   bounded range. This change DOES NOT automatically discover or verify your ETL.
+   The approval's trust depends on the owner's reconciliation and honest lifecycle.
+
+ADMIN API (same permissions and CSRF rules as existing Admin Center)
+GET    /api/v1/admin/chat/load-completeness
+PUT    /api/v1/admin/chat/load-completeness
+DELETE /api/v1/admin/chat/load-completeness
+
+LIMITS
+This implementation supports global Automotive fact_sales approvals. A regional
+subset may USE global evidence, but it still executes only authorized regional SQL;
+regional users/admins cannot certify the global dataset. Insurance and additional
+facts are outside this feature. It is not a universal multi-source load registry.
+Approval is metadata, not a warehouse snapshot lock. Freeze the test warehouse and
+follow revoke/load/publish discipline. Human-reviewed reference SQL, real office
+provider behaviour and native PostgreSQL still require live acceptance.

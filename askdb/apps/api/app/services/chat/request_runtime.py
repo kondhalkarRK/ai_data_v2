@@ -94,6 +94,7 @@ async def prepare_typed_request(
     memory,
     today: date | None = None,
     completeness_sources=(),
+    completeness_loader=None,
     cancel_requested=None,
 ) -> TypedPreparation:
     principal = RequestPrincipal(user.id, scope, Industry.AUTOMOTIVE)
@@ -188,6 +189,8 @@ async def prepare_typed_request(
             )
             return TypedPreparation(result, context, None, None)
         try:
+            if completeness_loader is not None:
+                completeness_sources = await completeness_loader(principal, pack)
             review = PlanReviewContext(
                 request_id=result.request_id,
                 principal=principal,
@@ -208,7 +211,7 @@ async def prepare_typed_request(
                     "completeness_inventory",
                 }:
                     result.status = "unavailable"
-                    result.reason = "Reporting-period completeness has not been verified for this selection. An administrator needs to connect approved load-status evidence. No analytical query ran."
+                    result.reason = "Reporting-period completeness has not been verified for this selection. An administrator must publish or renew a verified load-range approval covering it. No analytical query ran."
                     result.request = result.request.model_copy(update={"clarification": None})
                     return TypedPreparation(
                         result,

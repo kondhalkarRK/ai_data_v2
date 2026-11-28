@@ -874,6 +874,11 @@ class ChatService:
 
         if typed_mode:
             try:
+                from app.services.chat.load_completeness import approved_sources
+
+                async def load_completeness(principal, pack):
+                    return await approved_sources(self._app, principal, pack, self._settings)
+
                 semantic_pack = await self._semantic.get_pack(self._industry)
                 preparation_started = time.perf_counter()
                 typed = await prepare_typed_request(
@@ -884,6 +889,7 @@ class ChatService:
                     analytics=self._analytics,
                     question=question,
                     memory=session_memory,
+                    completeness_loader=load_completeness,
                     cancel_requested=lambda: bool(
                         (cancel_event is not None and cancel_event.is_set())
                         or (cancel_requested is not None and history_id in cancel_requested)
@@ -965,9 +971,21 @@ class ChatService:
                         return False
                     current_scope = await load_region_scope(self._app, current_user)
                     current_pack = await self._semantic.get_pack(self._industry)
+                    from app.services.chat.request_context import RequestPrincipal
+
+                    sources_unchanged = (
+                        not typed.analysis_review.completeness_sources
+                        or await approved_sources(
+                            self._app,
+                            RequestPrincipal(current_user.id, current_scope, self._industry),
+                            current_pack,
+                            self._settings,
+                        ) == typed.analysis_review.completeness_sources
+                    )
                     return (
                         current_scope.cache_key() == self._region_scope.cache_key()
                         and pack_fingerprint(current_pack) == typed.context.semantic_version
+                        and sources_unchanged
                     )
 
                 async def analysis_cancelled():
@@ -1080,7 +1098,8 @@ class ChatService:
                 }.get(dependent_result.status, "dependent_analysis")
                 local_narration_started = time.perf_counter()
                 dependent_view = presentation(typed.analysis_plan, dependent_result, semantic_pack,
-                    today=typed.analysis_date or business_today(semantic_pack.model.query_policy), context=typed.context)
+                    today=typed.analysis_date or business_today(semantic_pack.model.query_policy), context=typed.context,
+                    completeness_sources=typed.analysis_review.completeness_sources)
                 if dependent_result.status in {"completed", "partial"} and request.definition_terms:
                     dependent_view["notes"].extend(
                         "Approved glossary: " + definition_from_metadata(t, semantic_pack, self._industry)

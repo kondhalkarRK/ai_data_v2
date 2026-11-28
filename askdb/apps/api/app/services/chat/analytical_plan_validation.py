@@ -58,8 +58,8 @@ class ExpectedRequirement:
 class CompletenessSource:
     """Pre-authorized evidence descriptor, not a model's completeness assertion.
 
-    Future code must obtain/recheck it from an authoritative scoped source. No
-    source is discovered, queried or inferred from MAX(date) in this module.
+    Chat obtains/rechecks this descriptor from approved server-side load metadata.
+    No source is discovered, queried or inferred from MAX(date) in this pure module.
     """
 
     reference: str

@@ -193,7 +193,7 @@ async def chat_runtime_status(
             "askBI": settings.ask_me_askbi_enabled,
         },
         "dependentExecutorActive": typed and settings.chat_dependent_analysis_enabled,
-        "completePeriodEvidence": "Not integrated into normal Chat; affected investigations are gated.",
+        "completePeriodEvidence": "Admin-certified load ranges are integrated. Check /api/v1/admin/chat/load-completeness for current approval; uncovered investigations stay gated.",
         "providerConfigured": llm_configured(settings),
         "providerConnectivityTested": False,
         "warehouseConnectivityTested": False,

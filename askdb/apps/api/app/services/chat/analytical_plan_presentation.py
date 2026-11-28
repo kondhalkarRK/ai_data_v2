@@ -1,6 +1,6 @@
 """Local, result-bound presentation. No provider calls or new analytical queries."""
 
-from datetime import date
+from datetime import date, timedelta
 
 from app.services.chat.narration import _fmt
 from app.services.chat.request_dates import comparison_ranges, resolve_period
@@ -180,7 +180,7 @@ def _summary(step, result, columns):
     return f"{result.total_groups} matching groups. All requested columns are retained below."
 
 
-def presentation(plan, result, pack, *, today: date, context=None):
+def presentation(plan, result, pack, *, today: date, context=None, completeness_sources=()):
     """Store a versioned display snapshot; history never recomputes relative dates."""
     by_id = {s.id: s for s in result.steps}
     steps = []
@@ -290,6 +290,30 @@ def presentation(plan, result, pack, *, today: date, context=None):
     ]
     primary = [*selectors[-1:], *headlines[:1]]
     summary = " ".join(f"{s['title']}: {s['summary']}" for s in primary)
+    interpretation_notes = []
+    if result.status in {"completed", "partial"} and any(
+        s.operation == "select_extreme" and s.request.time_grain
+        and s.request.ranking.direction == "asc" and s.request.ranking.basis == "value"
+        for s in plan.steps
+    ):
+        for headline in headlines:
+            if by_id[headline["id"]].completeness_verified is False:
+                continue
+            definition = next(s for s in plan.steps if s.id == headline["id"])
+            changes = [o for o in definition.outputs if o.role == "change"]
+            for row in by_id[headline["id"]].rows:
+                for output in changes:
+                    delta = row.get(output.name)
+                    if delta is not None and delta >= 0:
+                        measure = pack.model.measures[output.semantic_id].display_name
+                        interpretation_notes.append(
+                            f"For {row.get('selected_period_start', 'the selected period')}, "
+                            f"{measure} did not decline against the stated baseline. "
+                            "The lowest period is not necessarily a dip; any negative "
+                            "component changes are offsets, not an explanation of a net decline."
+                        )
+        if interpretation_notes:
+            summary += " " + " ".join(interpretation_notes)
     if result.status in {"denied", "failed", "cancelled", "disabled"}:
         summary = result.message
         steps = []
@@ -303,6 +327,29 @@ def presentation(plan, result, pack, *, today: date, context=None):
         summary = "Some parts could not be verified. " + summary
     if not summary:
         summary = "The requested analysis is shown in order below."
+    coverage = None
+    references = {s.eligibility.source_ref for s in plan.steps if s.eligibility and s.eligibility.source_ref}
+    sources = [s for s in completeness_sources if s.reference in references]
+    if (
+        steps and result.status in {"completed", "partial", "empty"}
+        and references and {s.reference for s in sources} == references
+        and all(
+            s.loaded_data_verified and s.kind in {"load_status", "combined"}
+            and s.scope_fingerprint == plan.scope_fingerprint and s.revision
+            and s.start and s.end_exclusive and s.start < s.end_exclusive
+            for s in sources
+        )
+    ):
+        start = max(s.start for s in sources)
+        end = min(s.end_exclusive for s in sources)
+        if start < end:
+            through = end - timedelta(days=1)
+            coverage = {"from": start.isoformat(), "through": through.isoformat(),
+                        "endExclusive": end.isoformat()}
+            summary += (
+                f" Data confirmed complete through {through.day} {through.strftime('%B %Y')}"
+                f" (approved from {start.day} {start.strftime('%B %Y')})."
+            )
     return {
         "version": 1,
         "status": result.status,
@@ -315,6 +362,7 @@ def presentation(plan, result, pack, *, today: date, context=None):
         ],
         "notes": [result.message] if result.message else [],
         "checks": result.checks,
+        "loadedDataCoverage": coverage,
     }
 
 

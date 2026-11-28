@@ -134,6 +134,26 @@ def check_results(compiled, records):
             result.status = "skipped"
             result.notes = [f"Not answered: prerequisite {b.id} is {b.status}." for b in blockers]
             continue
+        if step.selection and step.request.time_grain and step.input_step:
+            source_step = by_id[step.input_step]
+            source_result = results[step.input_step]
+            period = source_step.request.period
+            months = {"month": 1, "quarter": 3, "year": 12}.get(source_step.request.time_grain)
+            if months and not source_step.request.group_by and period and period.start and period.end_exclusive:
+                expected = (
+                    (period.end_exclusive.year - period.start.year) * 12
+                    + period.end_exclusive.month - period.start.month
+                ) // months
+                if source_result.total_groups != expected:
+                    result.status = "skipped"
+                    result.notes = [
+                        f"Cannot identify the extreme period: expected {expected} period observations, "
+                        f"but found {source_result.total_groups}. Missing observations are not verified zeroes."
+                    ]
+                    source_result.status = "partial"
+                    source_result.completeness_verified = False
+                    source_result.notes.extend(result.notes)
+                    continue
         if step.selection and total > min(step.selection.cohort_cap, compiled.display_limit):
             result.status = "clarification"
             result.notes = [

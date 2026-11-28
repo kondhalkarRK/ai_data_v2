@@ -3,6 +3,7 @@
 
 import json
 import uuid
+from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -47,6 +48,24 @@ def test_result_bound_narrative_covers_selection_baseline_and_contributors(wareh
     }
 
 
+@pytest.mark.parametrize("baseline", [100, 500])
+def test_lowest_month_does_not_assert_a_dip_when_flat_or_above_baseline(warehouse, baseline):
+    review, db = warehouse
+    db.execute("UPDATE automotive.fact_sales SET total_sales=250 WHERE sales_date='2026-01-05'")
+    db.executemany(
+        "INSERT INTO automotive.fact_sales(order_id,carline_id,region_id,dealer_id,"
+        "sales_date,order_qty,total_sales) VALUES (?,?,?,?,?,?,?)",
+        [(100, 1, 1, 1, "2025-12-05", 1, baseline / 2),
+         (101, 2, 2, 2, "2025-12-05", 1, baseline / 2)],
+    )
+    compiled, review, _, result = run(warehouse, extreme_period_example)
+    assert result.status == "partial", result.model_dump()
+    view = presentation(compiled.plan, result, review.pack, today=TODAY)
+    assert "did not decline against the stated baseline" in view["summary"]
+    assert "lowest period is not necessarily a dip" in view["summary"]
+    assert result.checks[0]["passed"]
+
+
 def test_wrong_reconciliation_never_gets_contributor_narration(warehouse):
     compiled, review, _, result = run(warehouse, extreme_period_example)
     detail = next(s for s in result.steps if s.id == "contributors")
@@ -77,6 +96,45 @@ def test_display_snapshot_never_rebases_explicit_dates_on_replay(warehouse):
     restored = json.loads(json.dumps(saved))
     assert restored == saved
     assert restored["steps"][2]["comparisonPeriods"][0]["currentStart"] == "2026-02-01"
+
+
+def test_approved_cutoff_is_in_answer_and_saved_snapshot_not_question_text(warehouse):
+    compiled, review, _, result = run(warehouse, extreme_period_example)
+    view = presentation(
+        compiled.plan, result, review.pack, today=TODAY,
+        completeness_sources=review.completeness_sources,
+    )
+    assert "Data confirmed complete through 31 October 2026" in view["summary"]
+    assert view["loadedDataCoverage"] == {
+        "from": "2025-11-01", "through": "2026-10-31", "endExclusive": "2026-11-01",
+    }
+    assert "Data confirmed complete through 31 October 2026" in narrative(view)
+    assert json.loads(json.dumps(view))["loadedDataCoverage"] == view["loadedDataCoverage"]
+    changed = tuple(
+        replace(s, end_exclusive=date(2026, 10, 1)) for s in review.completeness_sources
+    )
+    updated = presentation(compiled.plan, result, review.pack, today=TODAY,
+                           completeness_sources=changed)
+    assert "Data confirmed complete through 30 September 2026" in updated["summary"]
+    assert "31 October 2026" not in updated["summary"]
+
+
+@pytest.mark.parametrize("invalid", ["missing", "unverified", "wrong_scope", "denied"])
+def test_no_confirmed_cutoff_without_usable_authorized_evidence(warehouse, invalid):
+    compiled, review, _, result = run(warehouse, extreme_period_example)
+    sources = review.completeness_sources
+    if invalid == "missing":
+        sources = ()
+    elif invalid == "unverified":
+        sources = tuple(replace(s, loaded_data_verified=False) for s in sources)
+    elif invalid == "wrong_scope":
+        sources = tuple(replace(s, scope_fingerprint="another-user") for s in sources)
+    else:
+        result.status = "denied"
+    view = presentation(compiled.plan, result, review.pack, today=TODAY,
+                        completeness_sources=sources)
+    assert "Data confirmed complete through" not in view["summary"]
+    assert view["loadedDataCoverage"] is None
 
 
 def test_running_progress_claims_no_completed_database_steps(warehouse):

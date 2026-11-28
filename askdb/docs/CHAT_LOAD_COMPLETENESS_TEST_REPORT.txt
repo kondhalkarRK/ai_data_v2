@@ -1,0 +1,90 @@
+LOAD COMPLETENESS AND DEPENDENT ROUTING - IMPLEMENTATION CHECK
+27 November 2026 - AskDB, main
+
+Implemented the missing normal-Chat evidence handoff using existing app_settings
+and admin_audit tables. Added authenticated/CSRF-protected admin status, approval
+and revoke endpoints plus a password-prompting operator CLI. No new migration.
+Approvals are explicit human/data-owner attestations, not automatic ETL verification.
+They expire, are versioned, bind to the semantic model and configured warehouse/
+reader identity, and are rechecked before and after dependent SQL execution.
+
+Real HTTP tests exercise BOTH streaming and synchronous endpoints with:
+- 13 seeded monthly observations, including the previous-month baseline outside
+  the 12-month selection window;
+- the named lowest-month question interpreted into four dependent tasks;
+- actual governed CTE SQL executed against an in-memory SQLite warehouse;
+- separate reference SQL for minimum month and signed region/model deltas;
+- exactly two fixture model calls and one analytical statement;
+- no approval: no analytical SQL;
+- revocation during the analytical statement: no SQL/result publication.
+
+Owner API tests cover audit records, normal-user/regional-admin denial, CSRF,
+invalid/future coverage, missing confirmation, unknown authority fields, source
+expiry, revocation, corrupt metadata, changed semantic/warehouse binding and
+revision rotation. Global approval is bound to each user's permitted regional
+scope; it grants no access to other regions.
+
+Execution/presentation tests also cover missing monthly observations and a selected
+lowest month that is flat or up against its baseline. Missing months block extreme
+selection/drill-down; no synthetic zero is used. Non-decline is stated explicitly
+and is not narrated as a verified dip or causal explanation.
+
+Fixture correction: the old visible manual plan used a 12-month date label although
+the seeded execution facts covered Jan-Mar only. That example now explicitly uses
+Q1. The new HTTP regression actually supplies all 12 requested months plus the
+preceding baseline month. Mutation tests still perturb coverage/reconciliation
+rather than accidentally assigning the unchanged dates. These are implementation
+fixtures, not human-reviewed holdouts or office-provider language tests.
+
+The CLI tests exercise status/approve/revoke wire methods and check that private
+login/evidence inputs are omitted from output. An insecure remote HTTP target is
+rejected before requesting a password. Credentials and connection URLs are not
+stored in the certificate or audit payload. No automatic request retries occur.
+
+Live limits: no office API, provider or PostgreSQL was available in this workspace.
+The office data owner must verify and publish the actual loaded interval; none was
+invented or published here. Follow revoke/load/reconcile/publish discipline, keep
+the warehouse stable during acceptance, and compare against reviewed reference SQL.
+This is an Automotive fact_sales approval path, not a universal load-status system.
+
+FINAL VERIFICATION - 28 November 2026
+
+Full API suite: 1,210 passed, 7 skipped, 2,938 warnings in 140.02 seconds.
+All seven skips explicitly require an opted-in native PostgreSQL test database.
+No failures remain in this run. Existing warnings include dependency/Python
+deprecations; this was not a warning-free build.
+
+Final presentation-only rerun after removing a redundant fixture helper:
+14 passed, 30 warnings in 7.11 seconds. Its executed period and assertions are
+unchanged; Q1 is now supplied directly by the corrected shared example.
+
+Selected Python Ruff checks passed for the new source, CLI, runtime, execution,
+presentation and test files. Name/import checks on shared service/admin/chat
+routes, Python compilation and git diff --check passed. Two existing unrelated
+long-line warnings in admin.py were not changed as part of this work.
+
+JUnit evidence is stored in ignored tmp/soci-qa/chat-load-regression.xml.
+Tests use SQLite, explicit fixture model replies and simulated read-only protocol;
+the totals do not represent 1,210 unseen questions or real-model answer accuracy.
+No frontend source changed in this follow-up, and no fresh live-browser acceptance
+is claimed. Both existing Chat transports use the same verified backend output.
+
+No office loaded-range approval was created, no actual .env was edited, no new
+branch was created, and no commit/push was performed. Operator steps are in
+CHAT_LOAD_COMPLETENESS_OFFICE_STEPS.txt. Only the real data owner can verify and
+publish the actual coverage; the application now has the complete path to use it.
+
+FOLLOW-UP: APPROVED CUTOFF IN ANSWERS - 28 November 2026
+Investigation summary/narration and saved display metadata now carry the approved
+loaded-data coverage, including an inclusive cutoff. An end-exclusive date of
+2026-11-01 produces "Data confirmed complete through 31 October 2026", together
+with the start of the approved range. Analysis and baseline dates remain separate.
+The date comes from the server's reviewed evidence; it is not copied from question
+text, hardcoded to October, or shown on denied/failed responses. A saved answer
+retains its original cutoff when subsequent load approvals change.
+
+Focused presentation + actual HTTP tests: 39 passed, 210 warnings in 59.22s.
+Final HTTP rerun with cutoff assertions on both transports: 6 passed, 14 deselected,
+57 warnings in 16.68s. Selected Ruff/name checks and git diff --check passed.
+This follow-up did not publish an office approval or rerun native PostgreSQL/live
+provider acceptance. Use the office guide to record the confirmed actual range.

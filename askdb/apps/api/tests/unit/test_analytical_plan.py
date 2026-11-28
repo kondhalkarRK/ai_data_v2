@@ -203,9 +203,12 @@ def extreme_period_example(base):
     Full-period prior-month baseline and combined dimensions are explicit HERE;
     they are not global defaults or proof that production interpretation knows them.
     """
-    totals = request(grain="month")
+    # This visible execution fixture has Jan-Mar observations, not twelve months.
+    # The actual HTTP regression supplies all 12 requested monthly observations.
+    period = {"label": "Q1 2026", "start": "2026-01-01", "end_exclusive": "2026-04-01"}
+    totals = request(grain="month", period=period)
     periods = metric_outputs() + period_outputs()
-    comparison = request(comparison=True)
+    comparison = request(comparison=True, period=period)
     steps = [
         step("month_totals", "aggregate", totals, periods, eligibility=ELIGIBILITY),
         step(
@@ -425,7 +428,7 @@ def test_multiple_measures_joins_or_windows_do_not_imply_dependency(
             "requirement_scope",
         ),
         (
-            lambda p: p["steps"][2]["request"]["period"].update(start="2026-01-01"),
+            lambda p: p["steps"][2]["request"]["period"].update(start="2026-02-01"),
             "requirement_scope",
         ),
         (
@@ -491,7 +494,7 @@ def test_structural_guards(base_review, mutation):
             "independent_reconciliation",
         ),
         (
-            lambda p: p["steps"][2]["request"]["period"].update(start="2026-01-01"),
+            lambda p: p["steps"][2]["request"]["period"].update(start="2026-02-01"),
             "independent_reconciliation",
         ),
         (
@@ -771,8 +774,8 @@ def test_changed_region_permissions_invalidate_plan(base_review):
     [
         ({"scope_fingerprint": "0" * 64}, "completeness_source"),
         ({"revision": ""}, "completeness_source"),
-        ({"end_exclusive": date(2026, 10, 1)}, "completeness_coverage"),
-        ({"start": date(2026, 1, 1)}, "completeness_coverage"),
+        ({"end_exclusive": date(2026, 3, 1)}, "completeness_coverage"),
+        ({"start": date(2026, 2, 1)}, "completeness_coverage"),
         ({"loaded_data_verified": False}, "loaded_completeness"),
     ],
 )

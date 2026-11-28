@@ -1,5 +1,9 @@
 SCIO AI CHAT - STEPS 1 TO 6
 27 November 2026
+FOLLOW-UP: the load-completeness implementation gap described below is now wired
+through audited owner approvals. See CHAT_LOAD_COMPLETENESS_OFFICE_STEPS.txt for
+the current mechanism and activation steps. The older notes below are retained as
+the record of the earlier repair checkpoint; live office acceptance is still pending.
 Workspace: E:\ai_data_rag\ai_data_v2\askdb
 Branch: main. No new branch created. Actual .env and office databases unchanged.
 

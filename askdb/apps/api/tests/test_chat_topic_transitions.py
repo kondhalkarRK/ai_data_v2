@@ -306,3 +306,125 @@ async def test_definition_clears_persisted_pending_after_engine_switch(connected
     assert conversation.session_memory["pending"] is None
     assert len(warehouse.statements) == before
     assert not any(x["event"] in {"sql", "rows", "chart"} for x in events)
+
+
+@pytest.mark.parametrize("endpoint", ["ask", "ask-sync"])
+@pytest.mark.parametrize("approval", ["active", "missing", "revoked_during_query"])
+async def test_lowest_month_http_uses_real_load_approval_and_checked_dependencies(
+    connected, monkeypatch, endpoint, approval
+):
+    from datetime import UTC, datetime
+
+    from app.services.chat import load_completeness as loads
+    from app.services.chat import request_dates
+    from tests.unit.test_dependent_chat import reply, verdict
+
+    e, warehouse, db = connected
+    monkeypatch.setattr(loads, "now_utc", lambda: datetime(2026, 11, 27, tzinfo=UTC))
+    monkeypatch.setattr(request_runtime, "business_today", lambda _: date(2026, 4, 1))
+    monkeypatch.setattr(request_dates, "business_today", lambda _: date(2026, 4, 1))
+    e.settings.chat_typed_execution_enabled = True
+    e.settings.chat_dependent_analysis_enabled = True
+    e.settings.sql_max_result_rows = 1000
+    db.execute("DELETE FROM automotive.fact_sales")
+    facts = []
+    for index in range(13):
+        month = request_dates.add_months(date(2025, 3, 1), index).isoformat()
+        for car in (1, 2):
+            revenue = 500 if month == "2026-02-01" else car * 1000
+            facts.append((index * 2 + car, car, car, car, month, 10, revenue))
+    db.executemany(
+        "INSERT INTO automotive.fact_sales(order_id,carline_id,region_id,dealer_id,"
+        "sales_date,order_qty,total_sales) VALUES (?,?,?,?,?,?,?)", facts,
+    )
+    e.client.cookies.set("nql_csrf", "load-test-csrf")
+    e.client.headers["x-csrf-token"] = "load-test-csrf"
+    path = "/api/v1/admin/chat/load-completeness"
+    if approval != "missing":
+        response = await e.client.put(path, json={
+            "start": "2025-03-01", "endExclusive": "2026-04-01",
+            "evidenceRef": "Synthetic complete monthly fixture; test evidence only",
+            "confirmAllRegions": True,
+        })
+        assert response.status_code == 200, response.text
+    decision = {
+        "outcome": "investigation", "summary": "Lowest month then contributors",
+        "measures": [{"id": "revenue"}],
+        "group_by": ["dim_region.region_name", "dim_carline.model"],
+        "period": {"label": "last 12 months", "relative": "last_n_months", "count": 12},
+        "analysis_tasks": [
+            {"id": "month_totals", "operation": "aggregate", "time_grain": "month"},
+            {"id": "lowest_month", "operation": "select_extreme", "source": "month_totals",
+             "ranking": {"measure_id": "revenue", "basis": "value", "direction": "asc",
+                         "limit": 1, "ties": "include"}},
+            {"id": "headline", "operation": "compare", "source": "lowest_month",
+             "binding_kind": "period", "binding_field": "fact_sales.sales_date"},
+            {"id": "contributors", "operation": "contributors", "source": "lowest_month",
+             "binding_kind": "period", "binding_field": "fact_sales.sales_date",
+             "group_by": ["dim_region.region_name", "dim_carline.model"],
+             "ranking": {"measure_id": "revenue", "basis": "absolute_change", "direction": "asc",
+                         "limit": 50, "ties": "include"}},
+        ],
+    }
+    e.llm.side_effect = [reply(decision), reply(verdict(
+        task_ids=[t["id"] for t in decision["analysis_tasks"]], requires_dependencies=True
+    ))]
+    if approval == "revoked_during_query":
+        original_execute = warehouse.execute
+
+        async def execute_and_revoke(statement, *args, **kwargs):
+            result = await original_execute(statement, *args, **kwargs)
+            if str(statement).startswith("WITH "):
+                await loads.revoke(
+                    e.session, actor=e.user, scope=RegionScope.all_regions(e.user),
+                    industry=Industry.AUTOMOTIVE,
+                )
+            return result
+
+        monkeypatch.setattr(warehouse, "execute", execute_and_revoke)
+    before = len(warehouse.statements)
+    events, text, _, meta = await ask(
+        e, endpoint, "Which month in the last 12 months had the lowest revenue, "
+        "and which region and model contributed most to that dip?"
+    )
+    assert e.llm.await_count == 2, (text, meta)
+    if approval == "missing":
+        assert "completeness" in text.lower()
+        assert len(warehouse.statements) == before
+        assert not any(x["event"] == "sql" for x in events)
+    elif approval == "revoked_during_query":
+        assert meta["analyticalExecution"]["status"] == "denied", (meta, text)
+        assert not meta["analyticalPresentation"]["steps"]
+        assert not any(x["event"] in {"sql", "rows"} for x in events)
+    else:
+        result = meta["analyticalExecution"]
+        assert result["status"] == "completed", (result, text)
+        steps = {s["id"]: s for s in result["steps"]}
+        assert len(steps) == 4 and all(s["verified"] for s in steps.values())
+        minimum = db.execute(
+            "SELECT sales_date,SUM(total_sales) revenue FROM automotive.fact_sales "
+            "WHERE sales_date>='2025-04-01' AND sales_date<'2026-04-01' "
+            "GROUP BY sales_date ORDER BY revenue ASC LIMIT 1"
+        ).fetchone()
+        assert steps["lowest_month"]["rows"][0]["period_start"] == minimum["sales_date"]
+        assert steps["lowest_month"]["rows"][0]["revenue_value"] == minimum["revenue"]
+        assert steps["headline"]["rows"][0]["revenue_change"] == -2000
+        expected = [dict(r) for r in db.execute(
+            "SELECT r.region_name,c.model,"
+            "SUM(CASE WHEN f.sales_date='2026-02-01' THEN f.total_sales "
+            "ELSE -f.total_sales END) delta "
+            "FROM automotive.fact_sales f JOIN automotive.dim_region r ON r.region_id=f.region_id "
+            "JOIN automotive.dim_carline c ON c.carline_id=f.carline_id "
+            "WHERE f.sales_date IN ('2026-01-01','2026-02-01') "
+            "GROUP BY r.region_name,c.model ORDER BY delta"
+        )]
+        assert [(r["dim_region_region_name"], r["dim_carline_model"], r["revenue_change"])
+                for r in steps["contributors"]["rows"]] == [
+            (r["region_name"], r["model"], r["delta"]) for r in expected
+        ]
+        assert sum(r["revenue_change"] for r in steps["contributors"]["rows"]) == -2000
+        assert result["checks"][0]["passed"] and result["analytical_queries"] == 1
+        assert any(x["event"] == "sql" and "WITH" in x["data"]["sql"] for x in events)
+        assert "2026-02-01" in text and "2026-01-01" in text and "South" in text
+        assert "Data confirmed complete through 31 March 2026" in text
+        assert meta["analyticalPresentation"]["loadedDataCoverage"]["through"] == "2026-03-31"

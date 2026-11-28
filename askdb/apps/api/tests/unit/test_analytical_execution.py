@@ -120,6 +120,18 @@ def test_named_extreme_period_uses_selected_month_and_independent_baseline(wareh
     assert all(r["__check_0"] == 0 for r in rows)
 
 
+def test_missing_month_cannot_be_silently_omitted_from_extreme_selection(warehouse):
+    review, db = warehouse
+    db.execute("DELETE FROM automotive.fact_sales WHERE sales_date='2026-02-05'")
+    _, _, _, result = run((review, db), extreme_period_example)
+    steps = {s.id: s for s in result.steps}
+    assert result.status == "partial"
+    assert steps["month_totals"].status == "partial"
+    assert steps["lowest_month"].status == "skipped" and not steps["lowest_month"].rows
+    assert steps["headline"].status == steps["contributors"].status == "skipped"
+    assert "Missing observations are not verified zeroes" in steps["lowest_month"].notes[0]
+
+
 def test_extreme_region_binds_only_selected_region(warehouse):
     _, _, _, result = run(warehouse, region_example)
     chosen = next(s for s in result.steps if s.id == "selected_region")

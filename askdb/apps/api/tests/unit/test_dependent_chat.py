@@ -394,7 +394,9 @@ async def test_missing_completeness_is_unavailable_without_analytical_sql(typed_
                 "Find the lowest revenue month in Q1 2026", conversation.id
             )
         ]
-    assert "An administrator needs to connect approved load-status evidence" in "".join(frames)
+    assert (
+        "An administrator must publish or renew a verified load-range approval" in "".join(frames)
+    )
     assert '"responseKind": "unavailable"' in "".join(frames)
     assert not any("WITH " in str(call) for call in connection.execute.await_args_list)
     assert not any(frame.startswith("event: sql\n") for frame in frames)

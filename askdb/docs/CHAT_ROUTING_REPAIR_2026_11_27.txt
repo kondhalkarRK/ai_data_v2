@@ -1,5 +1,8 @@
 SCIO CHAT ROUTING REPAIR
 27 November 2026
+Follow-up: normal Chat now consumes audited admin load approvals and rechecks them
+before/after dependent execution. See CHAT_LOAD_COMPLETENESS_OFFICE_STEPS.txt. The
+unconnected-source statements below describe the preceding repair checkpoint.
 Branch: main. No new branch, commit or push was created for this repair.
 
 WHAT WAS WRONG
