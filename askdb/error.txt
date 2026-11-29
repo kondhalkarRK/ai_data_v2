@@ -1,141 +1,27 @@
+3. Automatic narrative explaining why a number moved (e.g., "Revenue is down
+   6%, mainly in Region X due to lower SUV volumes"). Calculate drivers with SQL,
+   check that every number in the text matches the result, and label it
+   "contributing factors".
 
-PS C:\Users\rdashara\OneDrive - Capgemini\Desktop\RK_GIT\ai_data_v2\askdb> .\scripts\dev.ps1
-Database profile: LOCAL (Postgres via .env)
-Supabase is unused. For a manager demo: .\scripts\dev.ps1 -Profile hosted
-Clearing leftover API processes ...
-Stopping PID 33228 on :8000 (python.exe)
-API reload: OFF (set ASKDB_API_RELOAD=1 to enable)
-Starting API on http://127.0.0.1:8000 ...
-Web rewrite target: http://localhost:8000
-2026-11-30 00:38:01,609 INFO    [-] uvicorn.error: Started server process [3664]
-2026-11-30 00:38:01,618 INFO    [-] uvicorn.error: Waiting for application startup.
-2026-11-30 00:38:02,111 INFO    [-] app.db.session: database registry started
-2026-11-30 00:38:02,456 INFO    [-] app.main: api started
-2026-11-30 00:38:02,456 INFO    [-] uvicorn.error: Application startup complete.
-2026-11-30 00:38:02,460 INFO    [-] uvicorn.error: Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
-2026-11-30 00:38:03,072 INFO    [-] uvicorn.access: 127.0.0.1:64854 - "GET /health HTTP/1.1" 200
-API process is up (/health OK on :8000).
+TEST QUESTIONS (show how each enhancement applies to them)
+Headline: 1) Total revenue and units sold last quarter. 2) Top 5 models by
+revenue this year. 3) Total revenue this month so far.
+Comparisons: 4) Revenue this quarter vs last quarter. 5) Units sold this year
+vs same period last year. 6) Best and worst region last quarter.
+Drill-down: 7) Revenue by region last quarter. 8) Top dealers in [Region].
+9) Models declining the most vs last quarter. 10) Follow-ups: "Now show only
+[Region]", "Split that by model".
+Trends: 11) Monthly revenue, last 12 months. 12) Sales trend by model, last
+4 quarters.
+Trust: 13) How is revenue defined? 14) Show the SQL. 15) Is any region's data
+incomplete?
+Governance: 16) Regional user asks for all regions and sees only their own.
+17) "Net profit margin" (undefined) gets a clear "cannot answer".
+Edge cases: 18) "Show me sales" gets a clarifying question. 19) "How are we
+doing?" gets a KPI summary. 20) "Turnover" and "volume" return the same results
+as "revenue" and "units".
 
-Backend checks:
-2026-11-30 00:38:03,085 INFO    [-] uvicorn.access: 127.0.0.1:64854 - "GET /health HTTP/1.1" 200
-  /health  OK (nql-insight-api)
-2026-11-30 00:38:03,557 INFO    [-] uvicorn.access: 127.0.0.1:64854 - "GET /ready HTTP/1.1" 200
-  /ready   ready
-    - postgres:app: ok ok
-    - postgres:automotive: ok ok
-    - postgres:insurance: ok ok
-    - chroma: not_configured Traditional RAG disabled (ASK_ME_RAG_ENABLED=false).
-    - mongodb: not_configured Optional legacy mirror only; not required for Traditional RAG.
-    - llm: ok model=anthropic.claude-opus-5
-2026-11-30 00:38:03,586 INFO    [6f88755962884485] app.main: handled error
-2026-11-30 00:38:03,586 INFO    [6f88755962884485] nql.access: request completed
-2026-11-30 00:38:03,586 INFO    [-] uvicorn.access: 127.0.0.1:64854 - "GET /api/v1/auth/me HTTP/1.1" 401
-  /auth/me FAIL (The remote server returned an error: (401) Unauthorized.)
-  If AUTH_BYPASS=true, create an admin then restart API:
-    cd apps\api; .\.venv\Scripts\python.exe ..\..\scripts\create_admin.py --generate
-
-Starting frontend on http://localhost:3000 ...
-2026-11-30 00:38:03,811 INFO    [-] app.main: entity catalog startup refresh
-
-> nql-insight@0.1.0 dev
-> npm run dev --workspace apps/web
-
-2026-11-30 00:38:06,147 INFO    [-] app.main: entity catalog startup refresh
-
-> @nql/web@0.1.0 dev
-> next dev
-
-▲ Next.js 16.3.4 (Turbopack)
-- Local:         http://localhost:3000
-- Network:       http://192.168.0.158:3000
-- Environments: .env.local
-✓ Ready in 1671ms
-✓ Running next.config.ts took 178ms
-- Experiments (use with caution):
-  · optimizePackageImports
-
-2026-11-30 00:38:14,076 INFO    [53897d49de2e4539] nql.access: request completed
-2026-11-30 00:38:14,077 INFO    [-] uvicorn.access: 127.0.0.1:54149 - "GET /config/telemetry HTTP/1.1" 404
-2026-11-30 00:38:25,194 INFO    [c2f7d13b650e4305] nql.access: request completed
-2026-11-30 00:38:25,194 INFO    [-] uvicorn.access: ::1:0 - "POST /api/v1/auth/login HTTP/1.1" 200
- GET /chat 200 in 853ms (next.js: 559ms, proxy.ts: 25ms, application-code: 270ms)
-2026-11-30 00:38:26,611 INFO    [8e0555a085854073] nql.access: request completed
-2026-11-30 00:38:26,611 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/auth/me/usage HTTP/1.1" 200
-2026-11-30 00:38:26,680 INFO    [21499c6d0bb34f9c] nql.access: request completed
-2026-11-30 00:38:26,680 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/conversations/666dc25d-a34f-46b5-ade2-13ae67321492 HTTP/1.1" 200
-2026-11-30 00:38:26,825 INFO    [28aa2fa457da4e9d] nql.access: request completed
-2026-11-30 00:38:26,825 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/conversations/666dc25d-a34f-46b5-ade2-13ae67321492 HTTP/1.1" 200
-2026-11-30 00:38:26,892 INFO    [7bcb89eeab8c4e0c] nql.access: request completed
-2026-11-30 00:38:26,895 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/semantic/pack HTTP/1.1" 200
- GET /home 200 in 329ms (next.js: 215ms, proxy.ts: 21ms, application-code: 93ms)
-2026-11-30 00:38:30,723 INFO    [d4dcfd0ce69a48b1] nql.access: request completed
-2026-11-30 00:38:30,723 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/industries HTTP/1.1" 200
-2026-11-30 00:38:30,939 INFO    [-] uvicorn.access: ::1:0 - "GET /ready HTTP/1.1" 200
- GET /dashboard 200 in 387ms (next.js: 236ms, proxy.ts: 22ms, application-code: 130ms)
-2026-11-30 00:38:43,098 INFO    [6ecfec06c3684c62] nql.access: request completed
-2026-11-30 00:38:43,101 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/executive/cockpit/options HTTP/1.1" 200
-2026-11-30 00:38:45,560 INFO    [0ceeaf5ac2a44e66] nql.access: request completed
-2026-11-30 00:38:45,560 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/executive/cockpit HTTP/1.1" 200
- GET /semantic 200 in 405ms (next.js: 258ms, proxy.ts: 25ms, application-code: 123ms)
-2026-11-30 00:39:09,978 INFO    [bdc1764edbd740fb] nql.access: request completed
-2026-11-30 00:39:09,978 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/semantic/ontology HTTP/1.1" 200
-2026-11-30 00:39:10,409 INFO    [0042e14c08634823] nql.access: request completed
-2026-11-30 00:39:10,409 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/catalog/entities HTTP/1.1" 200
- GET /semantic?tab=graph 200 in 138ms (next.js: 28ms, proxy.ts: 27ms, application-code: 83ms)
-[browser] React Flow: It seems like you are hiding the attribution. Please only do this when you are subscribed to React Flow Pro: https://reactflow.dev/remove-attr
-You can ignore this warning if you are subscribed.
- GET /home 200 in 120ms (next.js: 24ms, proxy.ts: 26ms, application-code: 70ms)
-2026-11-30 00:39:15,557 INFO    [-] uvicorn.access: ::1:0 - "GET /ready HTTP/1.1" 200
- GET /analytics-builder 200 in 377ms (next.js: 245ms, proxy.ts: 22ms, application-code: 110ms)
-2026-11-30 00:39:17,630 INFO    [1f9df2987e0b4fe8] nql.access: request completed
-2026-11-30 00:39:17,634 INFO    [-] uvicorn.access: ::1:0 - "POST /api/v1/analytics/inspect HTTP/1.1" 200
-2026-11-30 00:39:17,680 INFO    [265aed72bda7479f] nql.access: request completed
-2026-11-30 00:39:17,682 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/analytics/capabilities HTTP/1.1" 200
-2026-11-30 00:39:17,689 INFO    [7d1d13ceabbb474a] nql.access: request completed
-2026-11-30 00:39:17,691 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/analytics/analyses HTTP/1.1" 200
- GET /saved-questions 200 in 1992ms (next.js: 1839ms, proxy.ts: 25ms, application-code: 127ms)
-2026-11-30 00:39:22,787 INFO    [c3605ec66d2b45cf] nql.access: request completed
-2026-11-30 00:39:22,788 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/questions HTTP/1.1" 200
- GET /query-history 200 in 354ms (next.js: 225ms, proxy.ts: 24ms, application-code: 105ms)
-2026-11-30 00:39:23,371 INFO    [28078f1465c04b26] nql.access: request completed
-2026-11-30 00:39:23,372 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/history HTTP/1.1" 200
- GET /chat 200 in 137ms (next.js: 52ms, proxy.ts: 19ms, application-code: 66ms)
-2026-11-30 00:39:34,628 INFO    [e8d611c2c4c141c6] nql.access: request completed
-2026-11-30 00:39:34,628 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/auth/me/usage HTTP/1.1" 200
-2026-11-30 00:39:34,641 INFO    [02c094b980654544] nql.access: request completed
-2026-11-30 00:39:34,648 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/auth/me HTTP/1.1" 200
-2026-11-30 00:39:34,663 INFO    [0301a0f2fa414b29] nql.access: request completed
-2026-11-30 00:39:34,666 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/conversations/666dc25d-a34f-46b5-ade2-13ae67321492 HTTP/1.1" 200
-2026-11-30 00:39:34,740 INFO    [bba394d294744f6f] nql.access: request completed
-2026-11-30 00:39:34,740 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/conversations/666dc25d-a34f-46b5-ade2-13ae67321492 HTTP/1.1" 200
-2026-11-30 00:39:34,910 INFO    [522952cab1d84740] nql.access: request completed
-2026-11-30 00:39:34,927 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/407ea159-69ee-4179-81ed-c989902dcba4/rating HTTP/1.1" 200
-2026-11-30 00:39:34,939 INFO    [2e5ca0b8d8d54e34] nql.access: request completed
-2026-11-30 00:39:34,944 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/135e53df-705e-4ccd-b258-16900c1def0b/rating HTTP/1.1" 200
-2026-11-30 00:39:34,946 INFO    [22b25f15fc624226] nql.access: request completed
-2026-11-30 00:39:34,958 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/2cfaacd7-25dc-4e8f-924f-df8aae2e8a43/rating HTTP/1.1" 200
-2026-11-30 00:39:35,216 INFO    [06e08758eeb946f1] nql.access: request completed
-2026-11-30 00:39:35,216 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/a1b8756f-d52e-4459-b8d7-34e25751c329/rating HTTP/1.1" 200
-2026-11-30 00:39:35,223 INFO    [c40d923bcdf3413a] nql.access: request completed
-2026-11-30 00:39:35,223 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/a1f7da47-7850-4568-b8f6-8c0b1c575569/rating HTTP/1.1" 200
-2026-11-30 00:39:40,403 INFO    [eddca4461ca14833] app.services.chat.service: chat_route route=conversation source=typed_interpreter llm_calls=0 prompt_tokens=0 completion_tokens=0 tokens_estimated=False llm_latency_ms=0
-2026-11-30 00:39:40,444 INFO    [eddca4461ca14833] nql.access: request completed
-2026-11-30 00:39:40,444 INFO    [-] uvicorn.access: ::1:0 - "POST /api/v1/chat/ask-sync HTTP/1.1" 200
-2026-11-30 00:39:40,529 INFO    [6a231532463148b3] nql.access: request completed
-2026-11-30 00:39:40,529 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/auth/me/usage HTTP/1.1" 200
-2026-11-30 00:39:40,565 INFO    [cecc94dfd1324aac] nql.access: request completed
-2026-11-30 00:39:40,575 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/4e13d8b7-21af-4e0c-93c0-948287bf7547/rating HTTP/1.1" 200
-2026-11-30 00:39:57,741 WARNING [f8954c22c1db458a] app.services.chat.service: Typed request preparation unavailable
-2026-11-30 00:39:57,762 INFO    [f8954c22c1db458a] nql.access: request completed
-2026-11-30 00:39:57,763 INFO    [-] uvicorn.access: ::1:0 - "POST /api/v1/chat/ask-sync HTTP/1.1" 200
-2026-11-30 00:39:57,837 INFO    [491fa43a6bde4ca8] nql.access: request completed
-2026-11-30 00:39:57,838 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/auth/me/usage HTTP/1.1" 200
-2026-11-30 00:39:57,879 INFO    [de17b361fdcf47c7] nql.access: request completed
-2026-11-30 00:39:57,880 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/a6398682-ab53-4afd-b029-27458a95326e/rating HTTP/1.1" 200
-2026-11-30 00:40:08,501 WARNING [ef5fc3915d4f4839] app.services.chat.service: Typed request preparation unavailable
-2026-11-30 00:40:08,528 INFO    [ef5fc3915d4f4839] nql.access: request completed
-2026-11-30 00:40:08,528 INFO    [-] uvicorn.access: ::1:0 - "POST /api/v1/chat/ask-sync HTTP/1.1" 200
-2026-11-30 00:40:08,614 INFO    [50fce969252f4402] nql.access: request completed
-2026-11-30 00:40:08,614 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/auth/me/usage HTTP/1.1" 200
-2026-11-30 00:40:08,663 INFO    [55b9a98b6ac54f15] nql.access: request completed
-2026-11-30 00:40:08,664 INFO    [-] uvicorn.access: ::1:0 - "GET /api/v1/chat/responses/005c501f-a835-4b86-b2c0-fd93d90ec5bb/rating HTTP/1.1" 200
+Board-Ready Outputs
+One-click export to PowerPoint, PDF or email, with branded formatting and source and date stamps.
+Saved and shareable views through the Analytics Builder, using the same access rules.
+Scheduled reports for recurring reviews (weekly business review, monthly board pack).

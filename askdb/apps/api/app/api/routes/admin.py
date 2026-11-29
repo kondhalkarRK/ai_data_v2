@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     ActiveIndustry,
-    RegionScopeDep,
     RequireAdmin,
     get_app_session,
     get_app_settings,
@@ -27,7 +26,6 @@ from app.schemas.catalog import CatalogRefreshRequest
 from app.schemas.common import ApiModel
 from app.schemas.reliability import UpdateMonitorRequest
 from app.semantic.service import SemanticService
-from app.services.chat import load_completeness
 from app.services.chat.query_cache import QUERY_CACHE
 from app.services.chat.value_dictionary import invalidate_value_dictionary
 from app.services.governance import (
@@ -43,8 +41,8 @@ from app.services.governance import (
     sync_llm_config,
     update_llm_config,
 )
-from app.services.governance.audit import AUDIT_CATEGORIES
 from app.services.governance.usage import ResetUsageKind
+from app.services.governance.audit import AUDIT_CATEGORIES
 from app.services.reliability import (
     DataReliabilityService,
     clear_reliability_cache,
@@ -59,53 +57,6 @@ SessionDep = Annotated[AsyncSession, Depends(get_app_session)]
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 SemanticDep = Annotated[SemanticService, Depends(get_semantic_service)]
 RegistryDep = Annotated[DatabaseRegistry, Depends(get_registry)]
-
-
-# Data owners explicitly attest a loaded range. No analytical rows or LLM are
-# used to invent this evidence; existing CSRF/admin guards apply to mutations.
-
-
-@router.get("/chat/load-completeness")
-async def get_chat_load_completeness(
-    admin: RequireAdmin, scope: RegionScopeDep, industry: ActiveIndustry,
-    session: SessionDep, semantic: SemanticDep, settings: SettingsDep,
-):
-    load_completeness.require_owner(admin, scope, industry)
-    from app.services.chat.request_context import RequestPrincipal
-
-    certificate = await load_completeness.read_certificate(session)
-    sources = await load_completeness.approved_sources(
-        session, RequestPrincipal(admin.id, scope, industry), await semantic.get_pack(industry),
-        settings,
-    )
-    return {
-        "active": bool(sources),
-        "certificate": certificate.model_dump(mode="json") if certificate else None,
-    }
-
-
-@router.put("/chat/load-completeness")
-async def put_chat_load_completeness(
-    body: load_completeness.CertifyLoadRequest,
-    admin: RequireAdmin, scope: RegionScopeDep, industry: ActiveIndustry,
-    session: SessionDep, semantic: SemanticDep, settings: SettingsDep,
-):
-    try:
-        certificate = await load_completeness.certify(
-            session, actor=admin, scope=scope, industry=industry,
-            pack=await semantic.get_pack(industry), body=body, settings=settings,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"active": True, "certificate": certificate}
-
-
-@router.delete("/chat/load-completeness")
-async def delete_chat_load_completeness(
-    admin: RequireAdmin, scope: RegionScopeDep, industry: ActiveIndustry, session: SessionDep,
-):
-    await load_completeness.revoke(session, actor=admin, scope=scope, industry=industry)
-    return {"active": False}
 
 
 class UpdateLlmRequest(ApiModel):

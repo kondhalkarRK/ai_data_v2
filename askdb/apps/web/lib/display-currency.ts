@@ -1,18 +1,22 @@
-/** Presentation only: source amounts remain in INR; no exchange-rate conversion. */
+/** Approved presentation rate. Source values and calculations remain in INR. */
 export const DISPLAY_CURRENCY = Object.freeze({
-  sourceCurrency: "INR", displayCurrency: "INR", notation: "Cr/Lakh",
+  sourceCurrency: "INR",
+  displayCurrency: "USD",
+  inrPerUsd: 95,
+  configuredOn: "2026-11-24",
+  source: "User-approved fixed display rate",
 });
-export const DISPLAY_CURRENCY_NOTE = "Amounts in INR (₹). Compact revenue labels use Cr or Lakh.";
+
+export const DISPLAY_CURRENCY_NOTE = `USD display · ₹${DISPLAY_CURRENCY.inrPerUsd} = US$1 · configured ${DISPLAY_CURRENCY.configuredOn} · user-approved fixed rate, not a live market rate. Source calculations remain in INR.`;
 
 export function formatRevenueInr(value: number | null | undefined, compact = true, digits = 2): string {
   if (value == null || !Number.isFinite(value)) return "—";
-  const absolute = Math.abs(value);
-  const rounded = Number(absolute.toFixed(digits));
-  const unit = compact && rounded >= 10_000_000
-    ? { divisor: 10_000_000, label: " Cr" }
-    : compact && rounded >= 100_000 ? { divisor: 100_000, label: " Lakh" } : null;
-  const number = new Intl.NumberFormat("en-IN", { maximumFractionDigits: compact ? digits : 20 }).format(unit ? absolute / unit.divisor : absolute);
-  return `${value < 0 ? "−" : ""}₹${number}${unit?.label ?? ""}`;
+  return new Intl.NumberFormat("en-US", {
+    style: "currency", currency: "USD",
+    notation: compact ? "compact" : "standard",
+    minimumFractionDigits: compact ? 0 : 2,
+    maximumFractionDigits: digits,
+  }).format(value / DISPLAY_CURRENCY.inrPerUsd);
 }
 
 /** Conservative fallback for governed SQL aliases when a chart has no metric metadata. */

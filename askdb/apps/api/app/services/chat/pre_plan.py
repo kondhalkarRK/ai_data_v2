@@ -144,7 +144,9 @@ def run_pre_plan(
                 classification=classification,
             )
 
-    follow_status = follow_up_context_status(session_memory, question, settings, industry=industry)
+    follow_status = follow_up_context_status(
+        session_memory, question, settings, industry=industry
+    )
     if follow_status == "expired" and is_contextual_followup(question):
         return PrePlanOutcome(
             proceed=False,
@@ -207,19 +209,6 @@ _QUESTION_WORDS = re.compile(
     r"what\s+drove(?:\s+the)?|what\s+caused(?:\s+the)?)\s+",
     re.I,
 )
-
-
-def requires_linked_analysis(question: str) -> bool:
-    """Conservative legacy capability guard, not a replacement for interpretation."""
-    q = question or ""
-    return bool(
-        re.search(r"\bthen\s+(?:show|rank|find|list|compare|explain|identify)\b", q, re.I)
-    ) or bool(
-        re.search(r"\b(?:highest|lowest|best|worst|largest|smallest|top|bottom)\b", q, re.I)
-        and re.search(r"\band\b.+\b(?:contribut\w*|attribut\w*)\b", q, re.I)
-    )
-
-
 _COMPOUND = re.compile(
     r"^\s*(?:explain|define|what\s+is)\s+(?P<term>[\w\s-]{2,40}?)\s+and\s+(?P<rest>(?:show|list|give|plot|chart)\b.+)$",
     re.I,
@@ -235,7 +224,7 @@ def strip_question_words(question: str) -> str | None:
 
 
 def split_compound(question: str) -> tuple[str, str] | None:
-    """ "Explain churn and show it for last quarter" -> ("churn", "show churn for last quarter")."""
+    """"Explain churn and show it for last quarter" -> ("churn", "show churn for last quarter")."""
     match = _COMPOUND.match(question or "")
     if match is None:
         return None

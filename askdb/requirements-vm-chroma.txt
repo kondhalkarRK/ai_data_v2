@@ -1,4 +1,0 @@
-# Optional document pilot only. Keep RAG off for the initial VM migration.
-# Chroma has a larger transitive dependency footprint; obtain IT approval first.
--r requirements-vm.txt
--e ./apps/api[rag-chroma]
