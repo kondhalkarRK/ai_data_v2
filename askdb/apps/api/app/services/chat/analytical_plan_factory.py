@@ -25,6 +25,7 @@ from app.services.chat.analytical_plan import (
     SelectionPolicy,
 )
 from app.services.chat.analytical_plan_validation import (
+    CompletenessSource,
     ExpectedRequirement,
     PlanReviewContext,
     RequiredBinding,
@@ -88,6 +89,34 @@ def materialize_plan(request, review: PlanReviewContext, *, today: date):
                 period = _closed_period(
                     period, source.time_grain, today, review.pack.model.query_policy
                 )
+    if review.automatic_calendar_reporting:
+        resolved = resolve_period(period, today, review.pack.model.query_policy)
+        cutoff = today.replace(day=1)
+        if period.relative == "last_n_months":
+            period = RequestedPeriod(
+                label="Last complete calendar months", start=add_months(cutoff, -period.count),
+                end_exclusive=cutoff,
+            )
+            resolved = resolve_period(period, today, review.pack.model.query_policy)
+        elif resolved.end and resolved.end > cutoff:
+            if not period.relative or not resolved.start or resolved.start >= cutoff:
+                raise RequestClarificationError(
+                    "This demo uses the previous month-end reporting cutoff. "
+                    "Which earlier complete period should I analyze?"
+                )
+            period = RequestedPeriod(
+                label="Through previous month-end", start=resolved.start, end_exclusive=cutoff,
+            )
+            resolved = resolve_period(period, today, review.pack.model.query_policy)
+        review = replace(review, completeness_sources=(CompletenessSource(
+            reference="automatic_closed_calendar",
+            kind="semantic_calendar",
+            scope_fingerprint=scope_fingerprint(review.principal.binding),
+            revision="calendar:" + cutoff.isoformat(),
+            start=resolved.start,
+            end_exclusive=cutoff,
+            loaded_data_verified=False,
+        ),))
     # The defaults below are the seven approved business decisions, not arbitrary
     # formulas or dimension allocations. Explicit comparisons always take priority.
     comparisons = request.comparisons or [
@@ -220,7 +249,8 @@ def materialize_plan(request, review: PlanReviewContext, *, today: date):
                 (
                     s
                     for s in review.completeness_sources
-                    if s.loaded_data_verified and s.kind in {"load_status", "combined"}
+                    if (s.loaded_data_verified and s.kind in {"load_status", "combined"})
+                    or (review.automatic_calendar_reporting and s.kind == "semantic_calendar")
                 ),
                 None,
             )

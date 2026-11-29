@@ -361,6 +361,7 @@ async def test_common_chat_backend_executes_one_compound_query_and_persists_even
 
 async def test_missing_completeness_is_unavailable_without_analytical_sql(typed_chat):
     service, conversation, connection, _, catalog = typed_chat
+    service._settings.environment = "production"
     service._settings.chat_dependent_analysis_enabled = True
     data = proposal()
     data["group_by"] = []

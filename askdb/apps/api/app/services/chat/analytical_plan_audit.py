@@ -81,6 +81,7 @@ def build_audit(*, run_id, typed, result, status, usage):
         ]
         if plan
         else [],
+        "periodPolicy": "automatic_previous_month" if review and review.automatic_calendar_reporting else "verified_loads",
         "sources": [
             {
                 "referenceFingerprint": _hash(s.reference),

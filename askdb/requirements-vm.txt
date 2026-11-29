@@ -1,0 +1,4 @@
+# Run from the askdb repository root using a fresh VM virtual environment.
+# Canonical runtime dependencies and analytics extras are in apps/api/pyproject.toml.
+# Editable installation preserves the repository paths used by semantic packs.
+-e ./apps/api[analytics]

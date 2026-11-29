@@ -51,6 +51,7 @@ class CompiledAnalysis:
     display_limit: int
     checks: tuple[tuple[str, str, str], ...]
     completeness_sources: tuple[CompletenessSource, ...] = ()
+    automatic_calendar_reporting: bool = False
 
 
 def _sql(expression):
@@ -419,7 +420,10 @@ def compile_analysis(
         physical = f"{table.db}.{table.name}" if table.db else table.name
         if physical not in allowed and physical not in aliases:
             raise TypedCompileError("Composite SQL references an unapproved source")
-    return CompiledAnalysis(sql, plan, display_limit, tuple(checks), review.completeness_sources)
+    return CompiledAnalysis(
+        sql, plan, display_limit, tuple(checks), review.completeness_sources,
+        review.automatic_calendar_reporting,
+    )
 
 
 def _projection(output, expressions, builder, *, prefix, period_bound):

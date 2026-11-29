@@ -84,6 +84,8 @@ class PlanReviewContext:
     max_total_model_calls: int = 2
     # Already spent on interpretation/correction for this SAME request.
     model_calls_used: int = 1
+    # Server policy for the demo only. Calendar closure is never load proof.
+    automatic_calendar_reporting: bool = False
 
 
 class PlanIssue(ContractModel):
@@ -420,7 +422,9 @@ def review_plan(plan: AnalyticalPlan, review: PlanReviewContext) -> PlanReview:
                         "Extreme periods must exclude incomplete periods.",
                         step=step.id,
                     )
-                elif eligible.evidence in {"unverified", "semantic_calendar"}:
+                elif eligible.evidence == "unverified" or (
+                    eligible.evidence == "semantic_calendar" and not review.automatic_calendar_reporting
+                ):
                     issue(
                         "loaded_completeness",
                         "Calendar closure alone does not prove the selected period was fully loaded.",
@@ -445,6 +449,7 @@ def review_plan(plan: AnalyticalPlan, review: PlanReviewContext) -> PlanReview:
                 step.operation in {"select_extreme", "select_ranked"}
                 and request.time_grain
                 and not source.loaded_data_verified
+                and not (review.automatic_calendar_reporting and source.kind == "semantic_calendar")
             ):
                 issue(
                     "loaded_completeness",

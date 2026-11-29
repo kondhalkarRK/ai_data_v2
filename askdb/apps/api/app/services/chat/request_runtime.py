@@ -189,7 +189,8 @@ async def prepare_typed_request(
             )
             return TypedPreparation(result, context, None, None)
         try:
-            if completeness_loader is not None:
+            automatic_calendar = settings.environment == "development"
+            if completeness_loader is not None and not automatic_calendar:
                 completeness_sources = await completeness_loader(principal, pack)
             review = PlanReviewContext(
                 request_id=result.request_id,
@@ -199,6 +200,7 @@ async def prepare_typed_request(
                 requirements=(),
                 completeness_sources=tuple(completeness_sources),
                 model_calls_used=result.usage.calls,
+                automatic_calendar_reporting=automatic_calendar,
             )
             plan, review = materialize_plan(result.request, review, today=today)
             checked = review_plan(plan, review)

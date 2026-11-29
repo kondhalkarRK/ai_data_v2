@@ -1,0 +1,49 @@
+AUTOMATIC DEMO REPORTING - 29 November 2026
+AskDB only, existing main branch. No actual .env edits, migration, installation,
+database writes to a live system, commit, push or new branch.
+
+IMPLEMENTED
+Development Chat materializes server-owned calendar evidence after interpretation.
+It does not query or renew manual load approvals. Complete-month selection and
+baseline calculation happen internally, with the previous month-end reporting
+cutoff. Explicit supported past windows are retained. Production retains the
+verified-load policy; a calendar descriptor cannot satisfy strict review.
+
+Calendar descriptors always have loaded_data_verified=false. Available arithmetic
+can be shown with an explicit completeness caveat; baseline/current missing sides
+or failed independent reconciliation still remove verified attribution, including
+when a step was already partial for another reason. Missing monthly observations
+stop dependent extreme selection. No zero is synthesized for missing observations.
+
+Both layouts receive the same versioned summary, reportingCutoff and source audit.
+The cutoff is saved with history, not recalculated on replay. Automatic replies say
+Reporting cutoff, never Data confirmed complete. Existing metadata-only checks,
+regional SQL rewriting, read-only guards, two-call compound budget, cancellation,
+permissions, formulas and report/document gates are retained.
+
+TEST EVIDENCE
+- Calendar unit checks cover monthly rollover, year rollover, leap-year February,
+  full twelve-month bounds, preservation of explicit past periods, current-month
+  clarification, and rejection of calendar-only evidence by strict review.
+- Actual HTTP/shared service/governed SQL against seeded SQLite covers both
+  transports, two fixture model calls and one analytical CTE, verified deltas and
+  reconciliation, no manual-approval lookup in automatic mode, missing monthly
+  observations, missing baseline, and continued production approval/revocation gates.
+- Final focused HTTP/runtime-policy run: 13 passed, 13 deselected, 120 warnings
+  in 39.02 seconds. The earlier date/HTTP run passed 16 cases in 20.50 seconds.
+  Provider replies and read-only protocol are fixtures; no office service is used.
+- Selected Ruff/name/import checks and git diff --check passed.
+
+Full API regression checkpoint: 1,225 passed, 7 skipped, 2,974 warnings in
+337.11 seconds. The seven skips require a configured disposable native PostgreSQL
+test server. The run finished with exit code 0. Existing deprecation warnings remain.
+JUnit evidence is in ignored tmp/soci-qa/chat-auto-reporting.xml.
+
+The final refinement also applies reconciliation failures to already-partial steps.
+After that change, the HTTP/runtime-policy run passed 13 cases (including absent
+baseline checks on BOTH transports); a final execution/plan/calendar regression
+passed 116 cases, 66 warnings in 21.28 seconds. Those targeted runs cover the latest
+code and tests added after the full checkpoint started; the full checkpoint is not
+presented as a later rerun of those final refinements. No new model calls were added.
+
+Native PostgreSQL and actual office model acceptance remain separate live checks.

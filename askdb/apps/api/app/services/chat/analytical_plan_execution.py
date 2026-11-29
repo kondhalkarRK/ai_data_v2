@@ -250,7 +250,7 @@ def check_results(compiled, records):
             )
             if not result.completeness_verified:
                 result.status = "partial"
-                if step.operation == "contributors":
+                if step.operation == "contributors" and not compiled.automatic_calendar_reporting:
                     result.verified = False
                 result.notes.append(
                     "Baseline loaded-period completeness is unverified; available observations do not prove a complete comparison."
@@ -272,7 +272,7 @@ def check_results(compiled, records):
         checks.append(
             {"headlineStep": head, "contributorStep": detail, "measure": measure, "passed": passed}
         )
-        if not passed and results[detail].status in {"completed", "empty"}:
+        if not passed and results[detail].status in {"completed", "empty", "partial"}:
             results[detail].status = "partial"
             results[detail].verified = False
             results[detail].notes.append(

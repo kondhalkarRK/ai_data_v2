@@ -180,7 +180,8 @@ def _summary(step, result, columns):
     return f"{result.total_groups} matching groups. All requested columns are retained below."
 
 
-def presentation(plan, result, pack, *, today: date, context=None, completeness_sources=()):
+def presentation(plan, result, pack, *, today: date, context=None, completeness_sources=(),
+                 automatic_calendar_reporting=False):
     """Store a versioned display snapshot; history never recomputes relative dates."""
     by_id = {s.id: s for s in result.steps}
     steps = []
@@ -328,6 +329,7 @@ def presentation(plan, result, pack, *, today: date, context=None, completeness_
     if not summary:
         summary = "The requested analysis is shown in order below."
     coverage = None
+    reporting_cutoff = None
     references = {s.eligibility.source_ref for s in plan.steps if s.eligibility and s.eligibility.source_ref}
     sources = [s for s in completeness_sources if s.reference in references]
     if (
@@ -350,6 +352,17 @@ def presentation(plan, result, pack, *, today: date, context=None, completeness_
                 f" Data confirmed complete through {through.day} {through.strftime('%B %Y')}"
                 f" (approved from {start.day} {start.strftime('%B %Y')})."
             )
+    if automatic_calendar_reporting and steps and result.status in {"completed", "partial", "empty"}:
+        calendars = [s for s in completeness_sources if s.kind == "semantic_calendar"
+                     and not s.loaded_data_verified and s.revision and s.end_exclusive
+                     and s.scope_fingerprint == plan.scope_fingerprint]
+        if calendars:
+            through = min(s.end_exclusive for s in calendars) - timedelta(days=1)
+            reporting_cutoff = through.isoformat()
+            summary += (
+                f" Reporting cutoff: {through.day} {through.strftime('%B %Y')}. "
+                "Results use available observations; load completeness has not been independently verified."
+            )
     return {
         "version": 1,
         "status": result.status,
@@ -363,6 +376,7 @@ def presentation(plan, result, pack, *, today: date, context=None, completeness_
         "notes": [result.message] if result.message else [],
         "checks": result.checks,
         "loadedDataCoverage": coverage,
+        "reportingCutoff": reporting_cutoff,
     }
 
 

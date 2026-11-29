@@ -1,4 +1,7 @@
 LOAD COMPLETENESS AND DEPENDENT ROUTING - IMPLEMENTATION CHECK
+UPDATE 29 NOVEMBER: development reporting now uses an automatic previous-month
+calendar cutoff instead of manual approval. The manual approval results below are
+historical and still apply to strict production mode. See CHAT_AUTOMATIC_REPORTING.txt.
 27 November 2026 - AskDB, main
 
 Implemented the missing normal-Chat evidence handoff using existing app_settings

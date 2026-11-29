@@ -974,7 +974,8 @@ class ChatService:
                     from app.services.chat.request_context import RequestPrincipal
 
                     sources_unchanged = (
-                        not typed.analysis_review.completeness_sources
+                        typed.analysis_review.automatic_calendar_reporting
+                        or not typed.analysis_review.completeness_sources
                         or await approved_sources(
                             self._app,
                             RequestPrincipal(current_user.id, current_scope, self._industry),
@@ -1099,7 +1100,8 @@ class ChatService:
                 local_narration_started = time.perf_counter()
                 dependent_view = presentation(typed.analysis_plan, dependent_result, semantic_pack,
                     today=typed.analysis_date or business_today(semantic_pack.model.query_policy), context=typed.context,
-                    completeness_sources=typed.analysis_review.completeness_sources)
+                    completeness_sources=typed.analysis_review.completeness_sources,
+                    automatic_calendar_reporting=typed.analysis_review.automatic_calendar_reporting)
                 if dependent_result.status in {"completed", "partial"} and request.definition_terms:
                     dependent_view["notes"].extend(
                         "Approved glossary: " + definition_from_metadata(t, semantic_pack, self._industry)

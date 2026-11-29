@@ -273,6 +273,13 @@ async def test_runtime_status_is_admin_only_and_does_not_probe_connections(previ
     assert "api_key" not in response.text.lower() and "postgresql://" not in response.text
     e.forbidden.assert_not_called()
     e.llm.assert_not_called()
+    e.settings.chat_typed_execution_enabled = True
+    e.settings.environment = "development"
+    automatic_status = (await e.client.get("/api/v1/chat/runtime-status")).json()
+    assert automatic_status["periodPolicy"] == "automatic_previous_month"
+    e.settings.environment = "production"
+    strict_status = (await e.client.get("/api/v1/chat/runtime-status")).json()
+    assert strict_status["periodPolicy"] == "verified_loads"
     e.user.role = Role.USER
     response = await e.client.get("/api/v1/chat/runtime-status")
     assert response.status_code == 403
@@ -309,7 +316,12 @@ async def test_definition_clears_persisted_pending_after_engine_switch(connected
 
 
 @pytest.mark.parametrize("endpoint", ["ask", "ask-sync"])
-@pytest.mark.parametrize("approval", ["active", "missing", "revoked_during_query"])
+@pytest.mark.parametrize(
+    "approval", [
+        "active", "missing", "revoked_during_query", "automatic", "automatic_missing_month",
+        "automatic_missing_baseline",
+    ]
+)
 async def test_lowest_month_http_uses_real_load_approval_and_checked_dependencies(
     connected, monkeypatch, endpoint, approval
 ):
@@ -326,6 +338,12 @@ async def test_lowest_month_http_uses_real_load_approval_and_checked_dependencie
     e.settings.chat_typed_execution_enabled = True
     e.settings.chat_dependent_analysis_enabled = True
     e.settings.sql_max_result_rows = 1000
+    automatic = approval.startswith("automatic")
+    e.settings.environment = "development" if automatic else "production"
+    if automatic:
+        async def no_manual_approval(*args, **kwargs):
+            raise AssertionError("Demo must not read manual load approvals")
+        monkeypatch.setattr(loads, "approved_sources", no_manual_approval)
     db.execute("DELETE FROM automotive.fact_sales")
     facts = []
     for index in range(13):
@@ -337,10 +355,15 @@ async def test_lowest_month_http_uses_real_load_approval_and_checked_dependencie
         "INSERT INTO automotive.fact_sales(order_id,carline_id,region_id,dealer_id,"
         "sales_date,order_qty,total_sales) VALUES (?,?,?,?,?,?,?)", facts,
     )
+    if approval == "automatic_missing_month":
+        db.execute("DELETE FROM automotive.fact_sales WHERE sales_date='2026-02-01'")
+    if approval == "automatic_missing_baseline":
+        db.execute("DELETE FROM automotive.fact_sales WHERE sales_date='2025-03-01'")
+        db.execute("UPDATE automotive.fact_sales SET total_sales=100 WHERE sales_date='2025-04-01'")
     e.client.cookies.set("nql_csrf", "load-test-csrf")
     e.client.headers["x-csrf-token"] = "load-test-csrf"
     path = "/api/v1/admin/chat/load-completeness"
-    if approval != "missing":
+    if approval in {"active", "revoked_during_query"}:
         response = await e.client.put(path, json={
             "start": "2025-03-01", "endExclusive": "2026-04-01",
             "evidenceRef": "Synthetic complete monthly fixture; test evidence only",
@@ -396,9 +419,27 @@ async def test_lowest_month_http_uses_real_load_approval_and_checked_dependencie
         assert meta["analyticalExecution"]["status"] == "denied", (meta, text)
         assert not meta["analyticalPresentation"]["steps"]
         assert not any(x["event"] in {"sql", "rows"} for x in events)
+    elif approval == "automatic_missing_month":
+        result = meta["analyticalExecution"]
+        steps = {s["id"]: s for s in result["steps"]}
+        assert result["status"] == "partial"
+        assert steps["lowest_month"]["status"] == "skipped"
+        assert not steps["lowest_month"]["rows"]
+        assert steps["contributors"]["status"] == "skipped"
+        assert "Missing observations are not verified zeroes" in text
+        assert "Data confirmed complete" not in text
+    elif approval == "automatic_missing_baseline":
+        result = meta["analyticalExecution"]
+        steps = {s["id"]: s for s in result["steps"]}
+        assert result["status"] == "partial" and not result["checks"][0]["passed"]
+        assert steps["lowest_month"]["verified"]
+        assert not steps["contributors"]["verified"]
+        assert all(r["revenue_baseline"] is None for r in steps["contributors"]["rows"])
+        assert "Contributing factors could not be verified" in text
     else:
         result = meta["analyticalExecution"]
-        assert result["status"] == "completed", (result, text)
+        expected_status = "partial" if automatic else "completed"
+        assert result["status"] == expected_status, (result, text)
         steps = {s["id"]: s for s in result["steps"]}
         assert len(steps) == 4 and all(s["verified"] for s in steps.values())
         minimum = db.execute(
@@ -426,5 +467,12 @@ async def test_lowest_month_http_uses_real_load_approval_and_checked_dependencie
         assert result["checks"][0]["passed"] and result["analytical_queries"] == 1
         assert any(x["event"] == "sql" and "WITH" in x["data"]["sql"] for x in events)
         assert "2026-02-01" in text and "2026-01-01" in text and "South" in text
-        assert "Data confirmed complete through 31 March 2026" in text
-        assert meta["analyticalPresentation"]["loadedDataCoverage"]["through"] == "2026-03-31"
+        if approval == "automatic":
+            assert "Reporting cutoff: 31 March 2026" in text
+            assert "Data confirmed complete" not in text
+            assert meta["analyticalPresentation"]["loadedDataCoverage"] is None
+            assert meta["analyticalPresentation"]["reportingCutoff"] == "2026-03-31"
+            assert steps["contributors"]["completeness_verified"] is False
+        else:
+            assert "Data confirmed complete through 31 March 2026" in text
+            assert meta["analyticalPresentation"]["loadedDataCoverage"]["through"] == "2026-03-31"

@@ -1,4 +1,8 @@
 SCIO - COMPLETE-PERIOD INVESTIGATIONS
+UPDATE 29 NOVEMBER: development demos now use automatic previous-month reporting.
+You do NOT need to run the approval commands below for development. See
+CHAT_AUTOMATIC_REPORTING.txt. The instructions below remain for strict production
+load verification and are retained as a record of the earlier implementation.
 Implemented 27-28 November 2026
 
 WHAT HAS CHANGED
