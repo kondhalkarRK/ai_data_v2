@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.cache import TTLCache
 from app.core.config import Industry, Settings
@@ -37,13 +39,27 @@ from app.services.chat.request_state import previous_request
 from app.services.chat.semantic_query_planner import SemanticQuery
 from app.services.chat.time_periods import Period
 from app.services.chat.value_dictionary import load_value_dictionary
-from app.services.security.region_scope import for_current_scope
+from app.services.security.region_scope import for_current_scope, forbidden_zones
 
 if TYPE_CHECKING:
     from app.services.chat.analytical_plan import AnalyticalPlan
     from app.services.chat.analytical_plan_validation import PlanReviewContext
 
 _CATALOGS: TTLCache[tuple[ScopedCatalog, date | None]] = TTLCache(ttl_seconds=300, max_entries=256)
+
+
+class PreparationUnavailableError(RuntimeError):
+    """Safe diagnostics only; never log driver messages, SQL or parameters."""
+
+    def __init__(self, stage, cause):
+        self.stage = stage
+        self.category = "timeout" if isinstance(cause, TimeoutError) else (
+            "database_error" if isinstance(cause, SQLAlchemyError) else "unexpected_error"
+        )
+        self.error_type = type(cause).__name__
+        state = getattr(getattr(cause, "orig", None), "sqlstate", None)
+        self.sqlstate = state if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state) else "unknown"
+        super().__init__("Approved context preparation failed")
 
 
 async def scoped_catalog(connection, pack, principal, timeout_seconds=10):
@@ -98,6 +114,21 @@ async def prepare_typed_request(
     cancel_requested=None,
 ) -> TypedPreparation:
     principal = RequestPrincipal(user.id, scope, Industry.AUTOMOTIVE)
+    terms = approved_definition_terms(question, pack)
+    classification = classify_message(question, Industry.AUTOMOTIVE, enabled=True)
+    if terms and classification.route != MessageRoute.UNSUPPORTED and not forbidden_zones(question, scope):
+        # Resolve exact approved definitions before catalog/warehouse/provider work.
+        # Context construction retains principal/industry/scope validation and the
+        # service clears pending clarification without losing confirmed analysis.
+        context = build_request_context(question, pack=pack, principal=principal)
+        preview = RoutePreview(
+            status="ready", original_question=question,
+            request=InterpretedRequest(outcome="definition", summary="Approved business definition",
+                                       definition_terms=list(terms)),
+            routes=["glossary"], semantic_version=context.semantic_version,
+            reason="Standalone definition resolved against approved business metadata.",
+        )
+        return TypedPreparation(preview, context, None, None)
     if pack.model.query_policy is None:
         raise ValueError("No approved typed-query policy")
     today = today or business_today(pack.model.query_policy)
@@ -109,10 +140,15 @@ async def prepare_typed_request(
     )
     catalog, as_of = None, None
     if analytics is not None and not skip_metadata:
-        async with asyncio.timeout(settings.nlq_sql_timeout_seconds):
-            catalog, as_of = await scoped_catalog(
-                analytics, pack, principal, settings.nlq_sql_timeout_seconds
-            )
+        try:
+            async with asyncio.timeout(settings.nlq_sql_timeout_seconds):
+                catalog, as_of = await scoped_catalog(
+                    analytics, pack, principal, settings.nlq_sql_timeout_seconds
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise PreparationUnavailableError("entity_catalog", exc) from exc
     try:
         prior = previous_request(
             memory.typed_request,
@@ -142,17 +178,6 @@ async def prepare_typed_request(
             question, principal, context, user.full_name, cancel_requested
         ),
     )
-    # A model proposal cannot turn an unambiguous approved definition into a
-    # data query. Preserve its call usage and resolve the business meaning locally.
-    terms = approved_definition_terms(question, pack)
-    if terms and result.status not in {"denied", "disabled"}:
-        result.request = InterpretedRequest(
-            outcome="definition",
-            summary="Approved business definition",
-            definition_terms=list(terms),
-        )
-        result.status, result.routes = "ready", ["glossary"]
-        result.reason = "Standalone definition resolved against approved business metadata."
     if result.request and result.request.outcome == "documents" and result.status == "partial":
         request = result.request
         supported = next(

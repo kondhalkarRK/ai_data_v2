@@ -115,7 +115,7 @@ from app.services.chat.query_router import (
 from app.services.chat.question_understanding import QuestionPlan
 from app.services.chat.request_context import ContextBudgetError
 from app.services.chat.request_evidence import render as render_typed_evidence
-from app.services.chat.request_runtime import prepare_typed_request
+from app.services.chat.request_runtime import PreparationUnavailableError, prepare_typed_request
 from app.services.chat.request_state import save_request
 from app.services.chat.response_contract import response_kind
 from app.services.chat.response_meta import (
@@ -873,6 +873,7 @@ class ChatService:
             )
 
         if typed_mode:
+            preparation_stage = "semantic_pack"
             try:
                 from app.services.chat.load_completeness import approved_sources
 
@@ -881,6 +882,7 @@ class ChatService:
 
                 semantic_pack = await self._semantic.get_pack(self._industry)
                 preparation_started = time.perf_counter()
+                preparation_stage = "typed_preparation"
                 typed = await prepare_typed_request(
                     settings=self._settings,
                     user=self._user,
@@ -895,12 +897,26 @@ class ChatService:
                         or (cancel_requested is not None and history_id in cancel_requested)
                     ),
                 )
+            except PreparationUnavailableError as exc:
+                logger.warning(
+                    "Typed request preparation unavailable stage=%s category=%s error_type=%s sqlstate=%s",
+                    exc.stage, exc.category, exc.error_type, exc.sqlstate,
+                )
+                narrative = (
+                    "The permitted entity catalog timed out. No answer query was executed. Please retry."
+                    if exc.category == "timeout" else
+                    "The permitted entity catalog is unavailable. No answer query was executed. Contact your administrator with the run ID."
+                )
+                async for frame in finish_without_sql(path="typed_unavailable", narrative=narrative):
+                    yield frame
+                return
             except (ContextBudgetError, ValueError) as exc:
                 async for frame in finish_without_sql(path="typed_unavailable", narrative=str(exc)):
                     yield frame
                 return
-            except Exception:
-                logger.warning("Typed request preparation unavailable")
+            except Exception as exc:
+                logger.warning("Typed request preparation unavailable stage=%s category=unexpected_error error_type=%s",
+                               preparation_stage, type(exc).__name__)
                 async for frame in finish_without_sql(
                     path="typed_unavailable",
                     narrative="Approved analytical context is unavailable. Please retry.",

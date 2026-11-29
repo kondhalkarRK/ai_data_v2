@@ -155,7 +155,7 @@ async def load_value_dictionary(
             "SELECT "
             f"'{domain.name}' AS domain_name, "
             f"'{domain.qualified_column}' AS column_name, "
-            "v.value, v.frequency "
+            f"v{index}.value, v{index}.frequency "
             "FROM ("
             f"SELECT {domain.column}::text AS value, COUNT(*)::bigint AS frequency "
             f"FROM {domain.table} "

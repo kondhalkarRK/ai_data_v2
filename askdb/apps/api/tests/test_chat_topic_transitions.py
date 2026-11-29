@@ -189,7 +189,7 @@ async def test_typed_data_definition_and_period_followup(connected, endpoint):
         ).fetchone()
     )
     assert rows == [reference]
-    assert e.llm.await_count == 3
+    assert e.llm.await_count == 2  # The approved definition is local, not a model call.
 
 
 @pytest.mark.parametrize("endpoint", ["ask", "ask-sync"])
@@ -313,6 +313,69 @@ async def test_definition_clears_persisted_pending_after_engine_switch(connected
     assert conversation.session_memory["pending"] is None
     assert len(warehouse.statements) == before
     assert not any(x["event"] in {"sql", "rows", "chart"} for x in events)
+
+
+@pytest.mark.parametrize("endpoint", ["ask", "ask-sync"])
+@pytest.mark.parametrize("question", [
+    "What is revenue?", "what i revenue", "How is ASP calculated?", "Define units sold",
+])
+async def test_definitions_work_with_broken_catalog_and_no_provider(
+    connected, monkeypatch, endpoint, question
+):
+    e, warehouse, _ = connected
+    e.settings.chat_typed_execution_enabled = True
+    broken = AsyncMock(side_effect=TimeoutError("PRIVATE warehouse details"))
+    monkeypatch.setattr(request_runtime, "scoped_catalog", broken)
+    e.llm.side_effect = AssertionError("Provider must not be required for definitions")
+    events, text, conversation, meta = await ask(e, endpoint, question)
+    assert meta["responseKind"] == "definition" and text
+    assert not any(x["event"] in {"sql", "rows", "chart"} for x in events)
+    broken.assert_not_called()
+    e.llm.assert_not_called()
+    assert warehouse.statements == []
+    # The local fast path must not poison the next new analytical question.
+    events, text, _, meta = await ask(
+        e, endpoint, "Revenue by region in January 2026", conversation
+    )
+    assert meta["responseKind"] == "unavailable" and "catalog timed out" in text
+    assert broken.await_count == 1 and not any(x["event"] == "sql" for x in events)
+
+
+@pytest.mark.parametrize("endpoint", ["ask", "ask-sync"])
+@pytest.mark.parametrize("failure", [TimeoutError, RuntimeError])
+async def test_catalog_failure_reports_safe_phase_without_leaking_details(
+    connected, monkeypatch, caplog, endpoint, failure
+):
+    e, _, _ = connected
+    e.settings.chat_typed_execution_enabled = True
+    monkeypatch.setattr(request_runtime, "scoped_catalog", AsyncMock(
+        side_effect=failure("PRIVATE_PASSWORD postgresql://private SELECT confidential")
+    ))
+    events, text, _, meta = await ask(e, endpoint, "Revenue by region in January 2026")
+    assert meta["responseKind"] == "unavailable"
+    assert "entity catalog" in text
+    assert "stage=entity_catalog" in caplog.text
+    category = "timeout" if failure is TimeoutError else "unexpected_error"
+    assert "category=" + category in caplog.text
+    assert "PRIVATE_PASSWORD" not in text + caplog.text
+    assert "postgresql://private" not in text + caplog.text
+    assert not any(x["event"] in {"sql", "rows"} for x in events)
+    e.llm.assert_not_called()
+
+
+async def test_driver_code_is_logged_without_sql_or_parameters(connected, monkeypatch, caplog):
+    from psycopg.errors import UndefinedTable
+    from sqlalchemy.exc import ProgrammingError
+
+    e, _, _ = connected
+    e.settings.chat_typed_execution_enabled = True
+    error = ProgrammingError("PRIVATE_SQL", {"password": "PRIVATE_PASSWORD"},
+                             UndefinedTable("PRIVATE_DRIVER_MESSAGE"))
+    monkeypatch.setattr(request_runtime, "scoped_catalog", AsyncMock(side_effect=error))
+    events, text, _, _ = await ask(e, "ask-sync", "Revenue by region in January 2026")
+    assert "category=database_error" in caplog.text and "sqlstate=42P01" in caplog.text
+    assert "PRIVATE_" not in text + caplog.text
+    assert not any(x["event"] in {"sql", "rows"} for x in events)
 
 
 @pytest.mark.parametrize("endpoint", ["ask", "ask-sync"])

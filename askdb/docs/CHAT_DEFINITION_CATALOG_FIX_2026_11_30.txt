@@ -1,0 +1,64 @@
+SCIO DEFINITION AND CATALOG FIX
+30 November 2026 - AskDB only, existing main branch
+
+REPRODUCED DEFECT
+The real value_dictionary loader named its inner derived tables v0, v1, etc.,
+but selected v.value and v.frequency. The alias v does not exist. Executing the
+actual SQL against the seeded fixture reproduced "no such column: v.value".
+This is a concrete loader defect consistent with office typed-preparation failures;
+the old office log itself suppressed the actual exception and cannot prove its SQLSTATE.
+Previous tests mocked the scoped catalog and therefore did not execute this query.
+
+FIXES
+1. Catalog projections now reference their actual v{index} subquery alias.
+2. Exact approved standalone definitions resolve before catalog/warehouse/provider
+   work. Principal, semantic industry, regional and safety checks remain in place.
+   Definition responses clear pending clarification while retaining the authorized
+   confirmed analysis for genuine follow-ups. Definitions incur zero model calls.
+3. A missing final s in "what is" is accepted only when the ENTIRE remainder is an
+   approved term. Analytical clauses, periods, unknown topics and unsafe requests
+   do not become invented glossary definitions.
+4. Catalog exceptions are labelled stage=entity_catalog with timeout/database/
+   unexpected categories. SQLSTATE is recorded only if it matches a five-character
+   driver code. Raw driver messages, SQL, parameters, passwords and URLs are not
+   logged by these handlers. Unexpected other preparation failures identify their
+   phase and exception type. Cancellation still propagates.
+5. The user receives a specific catalog-unavailable/timeout message when appropriate,
+   rather than every failure being called unavailable approved context.
+
+VERIFICATION
+New direct SQL tests execute the actual UNION catalog loader AND all typed catalog
+queries against seeded SQLite after PostgreSQL-to-SQLite dialect conversion. They
+verify make/model links and scoped latest dates, including West-only data. All three
+pass after the alias fix; the first two failed on the missing v alias before it.
+
+Actual streaming and synchronous endpoints are tested with catalog failure and no
+provider for revenue, the reported wording "what i revenue", ASP and units definitions.
+The next analytical question must still use the catalog and fail clearly if it is
+unavailable. Tests also check timeout categories and that PostgreSQL 42P01 is logged
+without injected private SQL, parameters, driver text or connection URLs.
+
+OFFICE ACTION
+Get the reviewed updated code onto the office checkout using the usual Git process.
+Restart the API (the shown dev.ps1 launch had reload OFF). Start a NEW conversation.
+Ask What is revenue, How is ASP calculated, then an analytical question with a clear
+period such as Revenue and units sold in October 2026. Check both Chat layouts and
+View SQL for the data answer. Existing saved error responses are not rewritten.
+
+No .env change, package install, database recreation or migration is needed for this
+repair. Do not enable AUTH_BYPASS or increase timeouts to hide an unresolved failure.
+If a new failure occurs, the server warning now identifies the phase/category and
+safe driver code. Real office provider/PostgreSQL acceptance remains necessary.
+
+No new branch, commit or push was created. Full regression results are recorded below
+after completion. Native PostgreSQL tests require a disposable opted-in test server;
+SQLite execution is not claimed as native PostgreSQL or live office acceptance.
+
+FINAL LOCAL RESULTS
+Full API regression checkpoint: 1,241 passed, 7 skipped (305.56 seconds).
+The seven skips require an explicitly configured native PostgreSQL test server.
+Final focused endpoint/runtime/boundary regression: 90 passed.
+Direct catalog SQL suite after adding regional isolation: 3 passed.
+The full run collected before the final driver-code and regional-isolation additions;
+those additions passed in the focused runs. Counts overlap and must not be added.
+No actual office gateway, live warehouse or browser rendering acceptance was run.

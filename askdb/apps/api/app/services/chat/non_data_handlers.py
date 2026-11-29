@@ -240,7 +240,9 @@ def approved_definition_terms(question: str, pack: Any | None) -> tuple[str, ...
     text = (question or "").strip().rstrip("?!.").strip()
     text = re.sub(r"^please\s+", "", text, flags=re.I)
     patterns = (
-        r"(?:what is|what's|what are|define|explain)\s+(?:the\s+)?(?P<a>.+)",
+        # Missing final 's' in 'what is'; the ENTIRE remainder must still be
+        # an exact approved term, never a filter/grouping/analytical clause.
+        r"(?:what is|what's|what are|what i|define|explain)\s+(?:the\s+)?(?P<a>.+)",
         r"how\s+(?:is|are)\s+(?P<a>.+?)\s+(?:defined|calculated|computed|measured)",
         r"what\s+does\s+(?P<a>.+?)\s+mean",
         r"(?:definition|meaning|formula)\s+(?:of|for)\s+(?P<a>.+)",
