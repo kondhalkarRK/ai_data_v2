@@ -1,0 +1,3 @@
+# Optional test/check tooling; not needed for a normal runtime.
+-r requirements-vm.txt
+-e ./apps/api[dev]
