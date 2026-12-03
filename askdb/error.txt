@@ -1,27 +1,77 @@
-3. Automatic narrative explaining why a number moved (e.g., "Revenue is down
-   6%, mainly in Region X due to lower SUV volumes"). Calculate drivers with SQL,
-   check that every number in the text matches the result, and label it
-   "contributing factors".
+Hello Everyone, Welcome to the Artifical intelgence Era!
+Capgemini Invent presents Scio - Ask Questions on Your Data and Get Instant Insights.
 
-TEST QUESTIONS (show how each enhancement applies to them)
-Headline: 1) Total revenue and units sold last quarter. 2) Top 5 models by
-revenue this year. 3) Total revenue this month so far.
-Comparisons: 4) Revenue this quarter vs last quarter. 5) Units sold this year
-vs same period last year. 6) Best and worst region last quarter.
-Drill-down: 7) Revenue by region last quarter. 8) Top dealers in [Region].
-9) Models declining the most vs last quarter. 10) Follow-ups: "Now show only
-[Region]", "Split that by model".
-Trends: 11) Monthly revenue, last 12 months. 12) Sales trend by model, last
-4 quarters.
-Trust: 13) How is revenue defined? 14) Show the SQL. 15) Is any region's data
-incomplete?
-Governance: 16) Regional user asks for all regions and sees only their own.
-17) "Net profit margin" (undefined) gets a clear "cannot answer".
-Edge cases: 18) "Show me sales" gets a clarifying question. 19) "How are we
-doing?" gets a KPI summary. 20) "Turnover" and "volume" return the same results
-as "revenue" and "units".
+Home Page: This is the landing page of AskDB. Here, we provide a sample visual representation of how the AI chat experience works. We can see the active connections currently configured within the application. All databases are connected, and the LLM API key has also been successfully configured.
 
-Board-Ready Outputs
-One-click export to PowerPoint, PDF or email, with branded formatting and source and date stamps.
-Saved and shareable views through the Analytics Builder, using the same access rules.
-Scheduled reports for recurring reviews (weekly business review, monthly board pack).
+/
+As we are dealing with data, having a strong Data Quality mechanism is essential. AskDB provides a "Data Trust Center" (take small pause 1-2seconds), which consists of six key data quality indicators used to calculate quality scores. We have implemented 20+ Data Quality rules to ensure data quality remains at the highest standard. All these DQ rules are fully configurable by administrators and can also be managed through YAML configuration files.
+
+
+On top of our data, we have built a semantic layer called "Semantic Atlas" (take small pause 1-2seconds).
+This semantic layer significantly enhances the intelligence and accuracy of the application. Since LLMs do not inherently understand business data and terminology, the semantic layer helps route user questions in the right direction and provides the appropriate business context and keywords to the LLM.`
+The beauty of Semantic Atlas is that both the semantic layer and business glossary are fully configurable through YAML files, allowing organizations to customize them according to their business requirements.
+
+For example, if a user asks, "Revenue by Month," the semantic layer understands that Revenue = Total Sales. Similarly, it maps business measures and dimensions, making the semantic layer highly effective in reducing LLM hallucinations and improving response accuracy.
+It also understands various business date formats and time-based expressions automatically.
+
+A few more examples:
+If a user asks for "ASP," the AI understands it as "Average Selling Price."
+If a user asks for the "top-selling car in NCR," the AI understands NCR as the Delhi NCR region.
+
+Ontology Browser (take small pause 1-2seconds): This helps users understand the business meaning of data and visualize how a Sales table is connected to other tables and business entities.
+It provides complete visibility into relationships, showing where a table is connected and how those connections are established. (add one more line)
+
+Executive KPI Analytics (take small pause 1-2seconds):
+This module provides executive KPI dashboards with various visualization capabilities that can be managed and customized as needed.
+We have incorporated most major KPI and chart types to support business analysis and decision-making.
+These are fully interactive dashboards that business users can utilize based on their specific requirements and preferences.(add one line more, see in spider chart, we can any make and see the saeles)
+
+Now, coming to the core part of the application, the AI Chat (take small pause 1-2seconds).
+Users can ask questions in natural language and instantly receive data-driven insights.
+For example, let's enter "Top-selling Tata cars."
+As we can see, the result shows that Nexon is the top-selling model.
+We can also navigate to the Charts section (take small pause 1-2seconds). Here, users can change the chart type using the available dropdown options.
+Next, we have the Narration section. Based on the retrieved results, the LLM automatically generates a business-friendly summary along with key highlights and insights.
+Now coming to the info icon. Where you can see 'How Scio handled this'
+so can users trust the generated result
+Users can review and validate the generated SQL query, and based on the Semantic Layer, a confidence score is calculated. The system also shows what it understood from the question, which business terms were mapped, and which join operations were performed (take small pause 1-2seconds).
+The application also suggests intelligent follow-up questions (wait for 3 sec).
+
+let ask new question - Thar vs Scorpio sales (pasue of 2 sec)
+see follow question, (pasue for 3 sec)
+
+Users can also monitor LLM usage, including token consumption and API call statistics.
+
+Analytics Builder (take small pause 1-2seconds):
+This module is designed for business users who want to perform ad hoc analysis.
+Users can leverage metrics, dimensions, and advanced analytics capabilities to perform deeper business analysis directly from this section.
+need to choose runnin total, then dimmesion then measre then run query (wait for 3 sec)
+
+
+Users can also monitor their individual token usage and API call consumption. (wait 2 sec)
+RBAC - Role-Based Access Control 
+We have integrated role-based access control at the regional level.
+
+Let's log out from the Admin account and log in as a North User.
+
+We have created security roles based on geography.
+A North_User can only view North region data, while a South_User can only access South region data. Similar restrictions apply to users from all other regions.
+
+Now let's ask a question (wait for 3 sec).
+This is just a sample use case. The access model is fully configurable and can be customized according to business requirements during deployment.
+
+
+Now let's go back to the Admin Panel by logging out.
+Admin Center (take small pause 1-2seconds):
+
+This is the area where administrators can manage multiple aspects of the application.
+LLM Settings: Administrators can change LLM models, adjust temperature settings, select the most suitable models, and analyze model-related costs.
+
+Admin LLM Dashboard: Administrators can view user-level and organization-wide LLM usage statistics, trend reports, and overall adoption metrics.
+
+Audit Center: The application records every action performed within the system and stores it in audit logs. These logs can later be used for monitoring, compliance, and analysis purposes.
+Data Trust Admin: Administrators can enable or disable DQ rules whenever changes are required within the Data Quality Engine.
+
+This is all about the Scio application.
+Thank you for your time, and stay tuned for more exciting updates and enhancements coming soon.
+
