@@ -592,6 +592,32 @@ Item (c) above is therefore dropped for now.
 - Tests: `tests/unit/test_compiler_periods.py` and the updated Phase 4 / Builder tests. The
   full API suite passes.
 
+**SQL security hardening (2026-12-06):**
+- **Leak closed: `automotive.mv_sales_monthly`.** The monthly rollup has a `region` (name)
+  column and is readable by `askdb_reader`, but it wasn't on the region-scope list, so a
+  restricted user (AI-written SQL, or the executive cockpit's brand/zone path) could get
+  all-region totals. It is now rewritten to the user's zones by region name (each name maps
+  to one zone; checked on the data). Verified as the reader: a North-only user gets exactly
+  North's total.
+- **Fail closed:** for a restricted user, SQL the parser can't read is denied when it names a
+  region table. Before, the check was skipped and the regex rewrite was trusted.
+- **System access blocked** (regex and parsed tree): `pg_catalog` / `information_schema` /
+  `pg_*` catalog tables, every `pg_*()` function, large objects, dblink, `*_to_xml`, and
+  `set_config` (which could change the row-security setting). Writes were already blocked,
+  and the connection is read-only at pool and transaction level as `askdb_reader`.
+- **Postgres row-level security (automotive migration 0004, written, NOT yet applied).**
+  Policies for `askdb_reader` on `dim_region` (zone of the state), and on `fact_sales`,
+  `fact_forecast_monthly` and `dim_dealer` (regions the reader can see).
+  - For restricted users the scoped connection sets `askdb.region_zones` transaction-local
+    before every statement, so a rollback can't drop it. Unset means all rows, so admins,
+    unrestricted users and jobs are unaffected; this is a backstop behind the rewrite.
+  - Materialized views can't carry policies; the rewrite covers them.
+  - Apply with `python scripts\migrate.py automotive upgrade head`. The local `askdb_owner`
+    password in `.env` was rejected, so it couldn't be applied or tested live here.
+- **Not covered:** insurance (out of scope) keeps the rewrite only.
+- Tests: `tests/unit/test_sql_security.py` (15). The full suite passes, and the golden set is
+  60/60 (one earlier run had a single non-repeating miss).
+
 **Testing budget:** while working, run only the golden groups a change touches
 (`--only <group>`). Run the full set once at the end of each phase. Throwaway probes are for new
 question kinds only, and are capped at about 15 questions.

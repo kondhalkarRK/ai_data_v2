@@ -21,10 +21,21 @@ _SELECT_INTO = re.compile(r"\bselect\b[\s\S]+?\binto\b", re.IGNORECASE)
 _FOR_UPDATE = re.compile(r"\bfor\s+update\b", re.IGNORECASE)
 _CHAINED = re.compile(r";\s*\S", re.IGNORECASE)
 _DANGEROUS_FUNCTIONS = re.compile(
-    r"\b(pg_sleep|pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|"
-    r"lo_export|dblink|dblink_exec)\s*\(",
+    # Any pg_* function (sleep, file access, backend control, config reload, stats), large
+    # objects, remote links, XML dumps of other queries, and set_config, which could change
+    # the session's region setting that row-level security reads.
+    r"\b(pg_[a-z0-9_]+|lo_[a-z_]+|dblink\w*|set_config|query_to_xml\w*|table_to_xml\w*|"
+    r"cursor_to_xml\w*|schema_to_xml\w*|database_to_xml\w*)\s*\(",
     re.IGNORECASE,
 )
+# System catalogs describe the database (roles, settings, other tables), never business data.
+_SYSTEM_CATALOG = re.compile(
+    r"\b(pg_catalog|information_schema)\s*\.|\bpg_(?:roles|user|shadow|authid|settings|"
+    r"stat\w*|class|namespace|tables|views|matviews|proc|database|policies|policy|"
+    r"available_extensions|file_settings|hba_file_rules)\b",
+    re.IGNORECASE,
+)
+_SYSTEM_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -51,6 +62,9 @@ def sql_is_safe(sql: str) -> tuple[bool, str]:
     dangerous = _DANGEROUS_FUNCTIONS.search(statement)
     if dangerous:
         return False, f"Dangerous function blocked: {dangerous.group(1)}."
+    system = _SYSTEM_CATALOG.search(statement)
+    if system:
+        return False, "System catalogs are not available; ask about the business data."
     if not re.search(r"\bSELECT\b", statement, re.IGNORECASE):
         return False, "Only SELECT queries are permitted."
     return _ast_check(statement)
@@ -88,6 +102,13 @@ def _ast_check(statement: str) -> tuple[bool, str]:
     for node in root.walk():
         if isinstance(node, _WRITE_NODES):
             return False, f"Statement contains a write operation: {type(node).__name__.upper()}."
+        # The parsed tree also sees quoted / spaced names the regexes above can miss.
+        if isinstance(node, exp.Table) and (
+            (node.db or "").lower() in _SYSTEM_SCHEMAS or node.name.lower().startswith("pg_")
+        ):
+            return False, "System catalogs are not available; ask about the business data."
+        if isinstance(node, exp.Anonymous) and _DANGEROUS_FUNCTIONS.match(f"{node.name}("):
+            return False, f"Dangerous function blocked: {node.name}."
     return True, ""
 
 

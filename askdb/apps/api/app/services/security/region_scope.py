@@ -162,6 +162,8 @@ _SCOPED_TABLES = (
     "automotive.dim_salesman",
     "automotive.fact_sales",
     "automotive.fact_forecast_monthly",
+    # Monthly rollup with a region_name column (no region_id); readable by the app role.
+    "automotive.mv_sales_monthly",
     "insurance.dim_region",
     "insurance.dim_policy",
     "insurance.fact_claims",
@@ -170,6 +172,10 @@ _SCOPED_TABLES = (
     "insurance.fact_forecast_monthly",
 )
 _DIM_REGION = frozenset({"automotive.dim_region", "insurance.dim_region"})
+# Tables carrying a region name instead of region_id: (region dimension, column).
+_BY_REGION_NAME: dict[str, tuple[str, str]] = {
+    "automotive.mv_sales_monthly": ("automotive.dim_region", "region"),
+}
 # Dimensions without region_id: limit rows to keys that appear in region-scoped facts.
 _DIM_VIA_FACT: dict[str, tuple[str, str, str]] = {
     "automotive.dim_carline": ("carline_id", "carline_id", "automotive.fact_sales"),
@@ -444,14 +450,17 @@ def unscoped_tables(sql: str, scope: RegionScope) -> list[str]:
     The regex rewrite keeps the SQL text intact but only sees ``FROM``/``JOIN``; this check
     catches what it misses (comma joins, unqualified names). A table counts as scoped only
     when it is the single source of a subquery whose WHERE filters to the user's zones.
-    SQL that SQLGlot can't parse keeps the regex result.
+    SQL that SQLGlot can't parse is not trusted: if it names a region table, it is reported
+    as unscoped (fail closed), since the filter can't be verified.
     """
     try:
         tree = sqlglot.parse_one(sql, read="postgres")
     except sqlglot.errors.SqlglotError:
-        return []
+        tree = None
     if tree is None:
-        return []
+        lowered = sql.lower()
+        named = [t for t in _SCOPED_TABLES if t.split(".", 1)[1] in lowered]
+        return [f"{named[0]} (query could not be checked)"] if named else []
     cte_names = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
     zones = sorted(scope.zones)
     missing: list[str] = []
@@ -496,6 +505,13 @@ def _region_id_predicate(table: str, industry: Industry, scope: RegionScope) -> 
 
 def _scoped_subquery(table: str, industry: Industry, scope: RegionScope) -> str:
     ind = Industry.INSURANCE if table.startswith("insurance.") else industry
+    if table in _BY_REGION_NAME:
+        # Each region_name belongs to exactly one zone (checked on the data, 2026-12-06).
+        dim, column = _BY_REGION_NAME[table]
+        return (
+            f"(SELECT * FROM {table} WHERE {column} IN "
+            f"(SELECT region_name FROM {dim} WHERE {scope.dim_predicate(ind)})) /*rls*/"
+        )
     if table in _DIM_REGION:
         pred = scope.dim_predicate(ind)
         return f"(SELECT * FROM {table} WHERE {pred}) /*rls*/"
@@ -510,6 +526,9 @@ def _scoped_subquery(table: str, industry: Industry, scope: RegionScope) -> str:
     return f"(SELECT * FROM {table} WHERE {pred}) /*rls*/"
 
 
+_SESSION_STATEMENT = re.compile(r"^\s*(SET|SHOW|RESET)\b", re.I)
+
+
 class RegionScopedConnection:
     """Forwards to an analytics connection after rewriting region-bearing SQL."""
 
@@ -519,12 +538,23 @@ class RegionScopedConnection:
         self._scope = scope
 
     async def execute(self, statement: Any, parameters: Any = None, **kwargs: Any) -> Any:
+        raw = statement.text if isinstance(statement, TextClause) else statement
         if isinstance(statement, TextClause):
             rewritten = apply_region_sql(statement.text, self._industry, self._scope)
             if rewritten != statement.text:
                 statement = sql_text(rewritten)
         elif isinstance(statement, str):
             statement = sql_text(apply_region_sql(statement, self._industry, self._scope))
+        if self._scope.restricted and not (
+            isinstance(raw, str) and _SESSION_STATEMENT.match(raw)
+        ):
+            # Database row-level security reads this (migration automotive 0004). Set per
+            # statement and transaction-local, so a rollback can't leave a query unscoped.
+            # SET statements are skipped: SET TRANSACTION must stay first in a transaction.
+            await self._inner.execute(
+                sql_text("SELECT set_config('askdb.region_zones', :zones, true)"),
+                {"zones": ",".join(self._scope.zones)},
+            )
         return await self._inner.execute(statement, parameters, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
