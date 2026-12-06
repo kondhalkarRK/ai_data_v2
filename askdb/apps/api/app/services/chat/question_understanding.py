@@ -257,8 +257,13 @@ _DECLINE = re.compile(
     r"weakest\s+growth)\b",
     re.I,
 )
-_UP_WORDS = r"(?:increasing|growing|rising|higher|improving|up)"
-_DOWN_WORDS = r"(?:decreasing|declining|falling|lower|dropping|shrinking|down)"
+_UP_WORDS = (
+    r"(?:increasing|growing|rising|higher|improving|up|grew|rose|increased|improved|gained)"
+)
+_DOWN_WORDS = (
+    r"(?:decreasing|declining|falling|lower|dropping|shrinking|down|fell|dropped|declined|"
+    r"decreased|shrank|slipped)"
+)
 _STABLE_WORDS = r"(?:stable|steady|flat|unchanged|consistent|holding\s+steady)"
 _DIRECTION_WORDS = rf"(?:{_UP_WORDS}|{_DOWN_WORDS}|{_STABLE_WORDS})"
 _METRIC_PHRASE = r"([a-z]+(?:\s+[a-z]+){0,4})"

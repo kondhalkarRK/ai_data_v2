@@ -19,6 +19,7 @@ from app.services.analytics.catalog import (
     TARGET_METRICS,
     Catalog,
     Selection,
+    last_n_months,
     parse_iso,
 )
 from app.services.chat.question_understanding import ExtractedFilter, QuestionPlan, filter_predicate
@@ -39,6 +40,9 @@ from app.services.chat.time_periods import FISCAL_YEAR_START_MONTH, anchor_sql
 
 MAX_ROWS = 500
 _GRAIN_MONTHS = {"month": 1, "quarter": 3, "year": 12}
+_OWN_PERIODS = frozenset(
+    {"growth_contribution", "divergence", "actual_vs_target", "actual_vs_forecast"}
+)
 _GROWTH_NAME = {"month": "mom_growth_pct", "quarter": "qoq_growth_pct", "year": "yoy_growth_pct"}
 
 
@@ -135,6 +139,13 @@ def date_window(
             f"{start.isoformat()} to {end.isoformat()}",
         )
     found = windows.get(preset)
+    if found is None and (months := last_n_months(preset)) is not None:
+        # "Last 9 months": whole months back from the latest loaded month, like the presets.
+        found = (
+            f"({month} - INTERVAL '{months - 1} months')" if months > 1 else month,
+            day_after,
+            f"Last {months} month{'s' if months != 1 else ''}",
+        )
     if found is None:
         return None
     return DateWindow(*found)
@@ -251,6 +262,13 @@ class _Compiler:
                 where.append(f"{column} >= {start}")
             if self.window.end:
                 where.append(f"{column} < {self.window.end}")
+        if self.spec.years:
+            years = ", ".join(str(int(y)) for y in sorted(set(self.spec.years)))
+            where.append(f"EXTRACT(YEAR FROM {column})::int IN ({years})")
+        if len(self.spec.month_range) == 2:
+            first, last = (int(m) for m in self.spec.month_range)
+            if 1 <= first <= last <= 12:
+                where.append(f"EXTRACT(MONTH FROM {column})::int BETWEEN {first} AND {last}")
         return where, joins
 
     def _aggregate(
@@ -292,7 +310,8 @@ class _Compiler:
         column = f"{prefix}{self.time_dim.alias}"
         if grain == "year":
             return f"{column} >= EXTRACT(YEAR FROM {self.window.start})::int"
-        return f"{column} >= date_trunc('{grain}', {self.window.start})::date"
+        # Month/quarter/half labels are 'YYYY-MM' text, which sorts like the dates it names.
+        return f"{column} >= to_char(date_trunc('{grain}', {self.window.start}), 'YYYY-MM')"
 
     def _share_partition(self) -> list[str]:
         """Share within each period when time is present, else within the first group."""
@@ -309,6 +328,9 @@ class _Compiler:
         handler = getattr(self, f"_render_{analysis}", None)
         if handler is None:
             raise BuilderCompileError(f"Analysis '{analysis}' is not available")
+        if (self.spec.years or self.spec.month_range) and analysis in _OWN_PERIODS:
+            # These compare their own periods; a list of years would silently not apply.
+            raise BuilderCompileError(f"'{analysis}' can't be limited to a list of years or months")
         query: BuilderQuery = handler()
         query.analysis = analysis
         query.metric_format = self.metric_def.format
@@ -521,7 +543,10 @@ LIMIT {MAX_ROWS}"""
         if self.time_dim.time_grain == "year":
             previous_period = f"cur.{t} - {max(1, shift_months // 12)}"
         else:
-            previous_period = f"(cur.{t} - INTERVAL '{shift_months} months')::date"
+            # The label is 'YYYY-MM' text: shift it as a date, then format it back.
+            previous_period = (
+                f"to_char(to_date(cur.{t}, 'YYYY-MM') - INTERVAL '{shift_months} months', 'YYYY-MM')"
+            )
         joins = [f"prev.{t} = {previous_period}"] + [
             f"prev.{d.alias} IS NOT DISTINCT FROM cur.{d.alias}" for d in self.cat_dims
         ]
@@ -555,8 +580,8 @@ LIMIT {MAX_ROWS}"""
     def _render_yoy_growth(self) -> BuilderQuery:
         return self._growth(shift_months=12, name="yoy_growth_pct", label="YoY growth in")
 
-    def _render_growth_contribution(self) -> BuilderQuery:
-        dim = self.cat_dims[0]
+    def _compared_periods(self) -> tuple[list[str], list[str], str, str]:
+        """WHERE/joins covering this period and the one before, the bucket CASE, and a label."""
         column = f"{self.alias}.{self.date_column}"
         data_end = f"({self.anchor} + INTERVAL '1 day')"
         if self.window is not None and self.window.start and self.window.end:
@@ -588,14 +613,19 @@ LIMIT {MAX_ROWS}"""
         saved_window, self.window = self.window, None
         where, joins = self._where()
         self.window = saved_window
-        expr = _dimension_expression(dim)
-        m_expr = self.metric.expression.format(alias=self.alias)
         bucket = f"CASE WHEN {column} >= {current_start} THEN 'current' ELSE 'previous' END"
         where = [
             *where,
             f"(({column} >= {current_start} AND {column} < {current_end}) OR "
             f"({column} >= {previous_start} AND {column} < {previous_end}))",
         ]
+        return where, joins, bucket, period_label
+
+    def _render_growth_contribution(self) -> BuilderQuery:
+        dim = self.cat_dims[0]
+        where, joins, bucket, period_label = self._compared_periods()
+        expr = _dimension_expression(dim)
+        m_expr = self.metric.expression.format(alias=self.alias)
         m = self.metric.alias
         sql = f"""WITH bucketed AS (
   SELECT {expr} AS {dim.alias},
@@ -626,6 +656,80 @@ LIMIT {self.spec.limit}"""
         query.value_column = f"change_{m}"
         query.overlay_columns = [f"current_{m}", f"previous_{m}"]
         query.notes.append(f"Compares the {period_label}.")
+        query.date_label = period_label
+        return query
+
+    def _render_divergence(self) -> BuilderQuery:
+        """Values where each metric moved in its stated direction ("revenue up, units down")."""
+        dim = self.cat_dims[0]
+        others = [m for m in self.sel.extra_metrics if m.fact == self.metric_def.fact]
+        directions = list(self.spec.directions)
+        if not others or len(directions) < 2:
+            raise BuilderCompileError("Divergence needs two metrics from one table and a direction for each")
+        second = _metric_spec(
+            QuestionPlan(
+                industry=self.industry,
+                intent="aggregation",
+                entity="metric_only",
+                metric=others[0].plan_metric,  # type: ignore[arg-type]
+            )
+        )
+        where, joins, bucket, period_label = self._compared_periods()
+        expr = _dimension_expression(dim)
+        metrics = [self.metric, second]
+        selects = ",\n         ".join(
+            f"{m.expression.format(alias=self.alias)} AS {m.alias}" for m in metrics
+        )
+        compared = ",\n         ".join(
+            f"COALESCE(MAX({m.alias}) FILTER (WHERE period_bucket = '{b}'), 0) AS {b}_{m.alias}"
+            for m in metrics
+            for b in ("current", "previous")
+        )
+        changes = ",\n       ".join(
+            f"100.0 * (current_{m.alias} - previous_{m.alias}) / NULLIF(previous_{m.alias}, 0) "
+            f"AS {m.alias}_change_pct"
+            for m in metrics
+        )
+        # Up / down: any move that way; flat: within +/-5% (documented band).
+        test = {"up": "> 0", "down": "< 0", "flat": "BETWEEN -5 AND 5"}
+        conditions = " AND ".join(
+            f"100.0 * (current_{m.alias} - previous_{m.alias}) / NULLIF(previous_{m.alias}, 0) "
+            f"{test[d]}"
+            for m, d in zip(metrics, directions[:2], strict=False)
+        )
+        first = self.metric.alias
+        sql = f"""WITH bucketed AS (
+  SELECT {expr} AS {dim.alias},
+         {bucket} AS period_bucket,
+         {selects}
+  FROM {self.physical} {self.alias}
+  {chr(10).join("  " + j for j in joins).strip()}
+  WHERE {" AND ".join(where)}
+  GROUP BY {expr}, {bucket}
+), compared AS (
+  SELECT {dim.alias},
+         {compared}
+  FROM bucketed
+  GROUP BY {dim.alias}
+)
+SELECT compared.*,
+       {changes}
+FROM compared
+WHERE {conditions}
+ORDER BY {first}_change_pct {"ASC" if directions[0] == "down" else "DESC"}
+LIMIT {self.spec.limit}"""
+        words = {"up": "rose", "down": "fell", "flat": "held steady"}
+        title = (
+            f"{self.catalog.metric_label(self.metric_def)} {words[directions[0]]} while "
+            f"{self.catalog.metric_label(others[0]).lower()} {words[directions[1]]}, "
+            f"by {self.sel.dimensions[0].label.lower()} ({period_label})"
+        )
+        query = self._query(sql, title)
+        query.value_column = f"{first}_change_pct"
+        query.overlay_columns = [f"{first}_change_pct", f"{second.alias}_change_pct"]
+        query.notes.append(f"Compares the {period_label}.")
+        if "flat" in directions[:2]:
+            query.notes.append("Steady means within ±5% of the period before.")
         query.date_label = period_label
         return query
 

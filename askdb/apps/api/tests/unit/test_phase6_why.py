@@ -44,6 +44,22 @@ def test_driver_words_and_a_named_split() -> None:
     assert understand_question(AUTO, "why did units fall by region").dimensions == ["region"]
 
 
+def test_while_is_not_read_as_the_colour_white() -> None:
+    from app.services.chat.pipeline import plan_turn
+    from app.services.chat.value_dictionary import BusinessValue, ValueDictionarySnapshot
+
+    snapshot = ValueDictionarySnapshot(
+        AUTO, (BusinessValue("Colour", "automotive.dim_color.colour_name", "Pearl White", 1),)
+    )
+    pack = SemanticService(get_settings())._load_pack(AUTO)
+    turn = plan_turn(
+        AUTO, "which models grew revenue while units fell",
+        snapshot=snapshot, pack=pack, allowed_schema=None,
+    )
+    assert turn.plan is not None and turn.plan.analysis == "divergence"
+    assert not turn.plan.filters
+
+
 def test_why_without_a_measure_is_not_a_driver_question() -> None:
     assert understand_question(AUTO, "why is the sky blue").analysis != "growth_ranking"
 

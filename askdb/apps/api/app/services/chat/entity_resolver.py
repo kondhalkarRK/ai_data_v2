@@ -78,6 +78,7 @@ _STOPWORDS = frozenset(
     causing reason reasons behind contributed contributing contributes
     drop drops dropped fall falls fell falling decline declined declining rise rose risen
     grew grow growing increase increased decrease decreased
+    while whilst but yet though although whereas despite
     """.split()  # noqa: SIM905
 )
 # Period words: quarters, halves, fiscal years and month names are time, never names.

@@ -203,7 +203,8 @@ def test_last_12_months_is_bounded_and_anchored_with_lookback() -> None:
     assert "MAX(fact_sales_latest.sales_date)" in q.sql
     assert "INTERVAL '11 months') - INTERVAL '2 months'" in q.sql
     assert "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW" in q.sql
-    assert "WHERE month >= date_trunc('month'" in q.sql
+    # 'YYYY-MM' label vs 'YYYY-MM' text (text >= date fails on PostgreSQL).
+    assert "WHERE month >= to_char(date_trunc('month'" in q.sql
     assert q.date_label == "Last 12 months"
 
 
@@ -246,7 +247,11 @@ def test_yoy_uses_calendar_exact_self_join() -> None:
     q = compile_builder_query(
         spec(metrics=["units_sold"], dimensions=["month", "make"], analysis="yoy_growth"), auto()
     )
-    assert "prev.month = (cur.month - INTERVAL '12 months')::date" in q.sql
+    # The month label is 'YYYY-MM' text: shifted as a date (text - interval fails on PostgreSQL).
+    assert (
+        "prev.month = to_char(to_date(cur.month, 'YYYY-MM') - INTERVAL '12 months', 'YYYY-MM')"
+        in q.sql
+    )
     assert "prev.make IS NOT DISTINCT FROM cur.make" in q.sql
     assert q.value_column == "yoy_growth_pct"
 

@@ -41,6 +41,7 @@ AnalyticsAnalysisKind = Literal[
     "actual_vs_target",
     "actual_vs_forecast",
     "above_average",
+    "divergence",
     # Saved before the redesign: "breakdown" is Standard, "variance" is Above average.
     "breakdown",
     "variance",
@@ -75,11 +76,17 @@ class AnalyticsSpec(ApiModel):
     date_preset: str | None = None
     date_from: str | None = None
     date_to: str | None = None
+    # Calendar filters that a single range cannot express: "2022 and 2024" (years), and
+    # "Jan-Mar of 2024 and 2025" (years plus monthRange [1, 3]). Empty means no filter.
+    years: list[int] = Field(default_factory=list, max_length=20)
+    month_range: list[int] = Field(default_factory=list, max_length=2)
     rank_method: RankMethod = "rank"
     # Growth contribution base: the period just before, or the same period a year earlier.
     # None = same period last year for year-scoped ranges, otherwise the period just before.
     compare_to: Literal["previous_period", "previous_year"] | None = None
     window: int = Field(default=3, ge=2, le=24, description="Moving-average periods")
+    # Divergence: the required direction of each metric, in order ("up", "down", "flat").
+    directions: list[Literal["up", "down", "flat"]] = Field(default_factory=list, max_length=4)
 
 
 class AnalyticsRunRequest(ApiModel):

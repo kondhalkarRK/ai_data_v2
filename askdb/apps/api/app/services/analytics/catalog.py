@@ -362,8 +362,23 @@ ANALYSES: tuple[AnalysisDef, ...] = (
         max_categories=2,
         max_dimensions=2,
     ),
+    AnalysisDef(
+        "divergence",
+        "Divergence",
+        "Growth",
+        "Values where two metrics moved in stated directions between the selected period and "
+        "the one before (e.g. revenue up while units fell).",
+        "Two metrics with directions, one business dimension, no time dimension.",
+        time="forbidden",
+        min_categories=1,
+        max_categories=1,
+        max_dimensions=1,
+        additive_only=True,
+    ),
 )
 _ANALYSIS_BY_ID = {item.id: item for item in ANALYSES}
+# Compiled for AI Chat only; not offered in the Builder's analysis menu.
+CHAT_ONLY_ANALYSES = frozenset({"divergence"})
 _LEGACY_ANALYSIS = {"breakdown": "basic", "variance": "above_average"}
 
 TARGET_DIMENSIONS = frozenset({"make", *TIME_GRAINS})
@@ -658,7 +673,8 @@ class Catalog:
                     requirement=a.requirement,
                 )
                 for a in ANALYSES
-                if a.id not in AUTOMOTIVE_ONLY_ANALYSES or self.industry is Industry.AUTOMOTIVE
+                if (a.id not in AUTOMOTIVE_ONLY_ANALYSES or self.industry is Industry.AUTOMOTIVE)
+                and a.id not in CHAT_ONLY_ANALYSES
             ],
             filter_domains=[FilterDomainCapability(id=d.name, label=d.label) for d in self.domains],
             date_presets=[DatePresetCapability(id=i, label=label) for i, label in DATE_PRESETS],
@@ -837,7 +853,7 @@ class Catalog:
                 )
             )
 
-        if sel.extra_metrics and sel.analysis.id not in {"basic", "trend", "comparison"}:
+        if sel.extra_metrics and sel.analysis.id not in {"basic", "trend", "comparison", "divergence"}:
             issues.append(
                 AnalyticsIssue(
                     code="extra_metrics_ignored",
@@ -1175,6 +1191,8 @@ class Catalog:
             date_preset=spec.date_preset,
             date_from=spec.date_from,
             date_to=spec.date_to,
+            years=list(spec.years),
+            month_range=list(spec.month_range),
         )
         cats = [d.id for d in sel.category_dims]
         time = sel.time_dims[0].id if sel.time_dims else "month"
@@ -1409,13 +1427,22 @@ def _plural(word: str) -> str:
     return word + "s"
 
 
+_LAST_N_MONTHS = re.compile(r"^last_(\d{1,3})_months$")
+
+
+def last_n_months(preset: str | None) -> int | None:
+    """N for a ``last_<n>_months`` preset (1-120), beyond the fixed list the Builder offers."""
+    match = _LAST_N_MONTHS.match(preset or "")
+    return int(match.group(1)) if match and 1 <= int(match.group(1)) <= 120 else None
+
+
 def _date_issues(
     preset: str | None, date_from: str | None, date_to: str | None
 ) -> list[AnalyticsIssue]:
     if not preset:
         return []
     clear = AnalyticsFix(label="Clear date filter", action="clear_date")
-    if preset not in _DATE_PRESET_IDS:
+    if preset not in _DATE_PRESET_IDS and last_n_months(preset) is None:
         return [
             AnalyticsIssue(
                 code="date_unknown", message="That date range isn't recognised.", fixes=[clear]

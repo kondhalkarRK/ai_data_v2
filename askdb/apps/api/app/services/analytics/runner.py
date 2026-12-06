@@ -576,16 +576,18 @@ def assist_spec(plan: QuestionPlan, catalog: Catalog) -> AnalyticsSpec:
 
     preset = None
     period = plan.period
+    if period is not None and period.years:
+        # "2023 and 2024", "Jan-Mar of 2024 and 2025": calendar filters, not one range.
+        months: list[int] = []
+        if period.start and period.end:
+            months = [period.start.month, (period.end - timedelta(days=1)).month]
+        spec = _assist_result(metric, dimensions, filters, analysis, plan, None, None, None)
+        return spec.model_copy(update={"years": sorted(period.years), "month_range": months})
     if period is not None:
         if period.relative in _RELATIVE_PRESETS:
             preset = _RELATIVE_PRESETS[period.relative]
-        elif period.relative == "last_n_months":
-            preset = {
-                3: "last_3_months",
-                6: "last_6_months",
-                12: "last_12_months",
-                24: "last_24_months",
-            }.get(period.count)
+        elif period.relative == "last_n_months" and period.count and 1 <= period.count <= 120:
+            preset = f"last_{period.count}_months"
         elif period.relative == "last_n_days":
             preset = {7: "last_7_days", 30: "last_30_days"}.get(period.count)
         if preset is None and period.start and period.end:

@@ -566,6 +566,32 @@ Item (c) above is therefore dropped for now.
   reviewed file edit), and a trace dashboard (the review item already has the plan and SQL).
 - **Live:** golden set 60/60. The new tests are in `tests/unit/test_phase7_learning.py`.
 
+**Shared compiler gaps closed (2026-12-06, user approved changing the shared compiler):**
+- **Month/quarter time bug fixed.** The time label is `'YYYY-MM'` text. The growth join
+  ("label − INTERVAL") and the period floor ("label ≥ date") failed on PostgreSQL. This also
+  broke Builder/AskBI YoY-by-month and moving averages with a date range, and two Builder
+  tests had pinned the broken SQL. Labels are now shifted through `to_date` and compared as
+  text. EXPLAIN on the live DB: the old forms fail, the new ones run.
+- **`last_<n>_months` (1–120)** is accepted by the compiler and validation; chat maps any N.
+  The Builder's preset list is unchanged.
+- **`years` / `monthRange` on `AnalyticsSpec`** (optional, empty by default, so existing specs
+  compile unchanged). They cover "2022 and 2024" and "Jan–Mar of 2024 and 2025".
+  `growth_contribution` and target/forecast variance refuse them with a clear error instead of
+  ignoring them.
+- **Divergence ("models with revenue up while units fell"):** this was a wrong answer twice
+  over. The past tense wasn't understood, "while" fuzzy-matched the colour "Pearl White", and
+  the v1 template was broken (unformatted `{_MONTH_LABEL}`, plain revenue by month), so AI
+  wrote the SQL.
+  - Past-tense direction words are now understood, and while/but/yet are resolver stop words.
+  - New compiler analysis `divergence` (two measures from one fact, a direction each, one split,
+    this period vs the one before; "flat" = ±5%), with a `directions` spec field.
+  - It is chat-only: hidden from the Builder menu via `CHAT_ONLY_ANALYSES`.
+  - v2 answers it with its own narration, including "No model matched: …".
+- **All five v1-only question types now answer on v2.** v1 templates remain only as the
+  fallback when v2 declines a partial mapping.
+- Tests: `tests/unit/test_compiler_periods.py` and the updated Phase 4 / Builder tests. The
+  full API suite passes.
+
 **Testing budget:** while working, run only the golden groups a change touches
 (`--only <group>`). Run the full set once at the end of each phase. Throwaway probes are for new
 question kinds only, and are capped at about 15 questions.

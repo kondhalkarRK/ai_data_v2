@@ -80,8 +80,10 @@ def test_same_months_in_two_years() -> None:
     assert planned.understood is not None and planned.understood.period is not None
     assert planned.understood.period.years == (2024, 2025)
     assert "BETWEEN 1 AND 3" in (planned.sql or "")
-    # v2 has no shape for it yet, so it declines and v1 answers.
-    assert compile_v2(planned.understood, question, auto()).sql is None
+    # v2 filters the years and the month range (shared compiler `years` / `monthRange`).
+    sql = compile_v2(planned.understood, question, auto()).sql or ""
+    assert "EXTRACT(YEAR FROM f.sales_date)::int IN (2024, 2025)" in sql
+    assert "EXTRACT(MONTH FROM f.sales_date)::int BETWEEN 1 AND 3" in sql
 
 
 def test_v2_declines_what_it_would_drop() -> None:
@@ -94,14 +96,31 @@ def test_v2_declines_what_it_would_drop() -> None:
     assert compiled.sql is None and "operator" in (compiled.reason or "")
 
 
-def test_v2_declines_month_growth() -> None:
-    # The shared compiler's month/quarter growth SQL fails on the database: v1 answers.
+def test_v2_month_growth_shifts_the_label_as_a_date() -> None:
     plan = understand_question(AUTO, "revenue growth by month")
-    assert plan.analysis == "period_growth"
-    compiled = compile_v2(plan, "revenue growth by month", auto())
-    assert compiled.sql is None and "growth" in (compiled.reason or "")
+    sql = compile_v2(plan, "revenue growth by month", auto()).sql or ""
+    # 'YYYY-MM' labels: shifted through to_date, never "text - INTERVAL".
+    assert "to_char(to_date(cur.month, 'YYYY-MM') - INTERVAL '1 months', 'YYYY-MM')" in sql
 
 
-def test_v2_declines_a_period_without_preset() -> None:
-    plan = understand_question(AUTO, "revenue last 2 months")
-    assert compile_v2(plan, "revenue last 2 months", auto()).sql is None
+def test_v2_answers_any_last_n_months() -> None:
+    plan = understand_question(AUTO, "revenue last 9 months")
+    compiled = compile_v2(plan, "revenue last 9 months", auto())
+    assert compiled.spec is not None and compiled.spec.date_preset == "last_9_months"
+    assert "INTERVAL '8 months'" in (compiled.sql or "")
+
+
+def test_v2_answers_divergence() -> None:
+    plan = understand_question(AUTO, "which models grew revenue while units fell")
+    assert plan.analysis == "divergence"
+    compiled = compile_v2(plan, "q", auto())
+    assert compiled.analysis == "divergence" and compiled.spec is not None
+    assert compiled.spec.metrics == ["revenue", "units_sold"]
+    assert compiled.spec.directions == ["up", "down"] and compiled.spec.dimensions == ["model"]
+    from app.services.chat.engine_v2 import narrate_v2
+
+    none = narrate_v2(compiled, [], [])
+    assert none is not None and none.startswith("No model matched: revenue rose while units sold fell")
+    rows = [{"model": "Nexon", "revenue_change_pct": 4.2, "units_sold_change_pct": -0.04}]
+    story = narrate_v2(compiled, list(rows[0]), rows) or ""
+    assert story.startswith("1 model matched") and "Nexon (+4.2% vs -0.04%)" in story

@@ -73,7 +73,9 @@ _TIME = {"month", "quarter", "year"}
 # Ranked answers keep their Top-N; every other shape returns the whole governed result.
 _RANKED = {"top_n", "bottom_n", "top_n_per_group", "ranking"}
 _FULL_LIMIT = 500
-_V2_ANALYSES = frozenset({"actual_vs_target", "actual_vs_forecast", "growth_contribution"})
+_V2_ANALYSES = frozenset(
+    {"actual_vs_target", "actual_vs_forecast", "growth_contribution", "divergence"}
+)
 
 
 @dataclass(slots=True)
@@ -165,7 +167,7 @@ def _variance_spec(
 
 
 # Plan analyses the Builder spec has no shape for; mapping them would answer a plain total.
-_NO_SPEC_SHAPE = frozenset({"year_window_compare", "divergence"})
+_NO_SPEC_SHAPE = frozenset({"year_window_compare"})
 
 
 def _lost_in_mapping(plan: QuestionPlan, spec: AnalyticsSpec, catalog: Catalog) -> str | None:
@@ -188,15 +190,36 @@ def _lost_in_mapping(plan: QuestionPlan, spec: AnalyticsSpec, catalog: Catalog) 
     unknown = [d for d in plan.dimensions if catalog.dimension(d) is None]
     if unknown:
         return f"dimension not in the catalog: {', '.join(unknown)}"
-    if plan.analysis == "period_growth" and any(d in {"month", "quarter"} for d in spec.dimensions):
-        # Shared-compiler bug (found 2026-12-05): month/quarter growth joins a 'YYYY-MM' text
-        # label to "label - INTERVAL", which PostgreSQL rejects. Year growth is fine.
-        return "month/quarter growth SQL from the shared compiler is invalid"
-    if plan.period is not None and (
-        plan.period.years or not (spec.date_preset or spec.date_from)
-    ):
+    if plan.period is not None and not (spec.date_preset or spec.date_from or spec.years):
         return f"period {plan.period.label} has no date preset"
     return None
+
+
+def _divergence_spec(
+    plan: QuestionPlan, spec: AnalyticsSpec, catalog: Catalog
+) -> tuple[AnalyticsSpec | None, str]:
+    """"Models with revenue up but units down": two measures, a direction each, one split."""
+    moves = list(plan.divergence or [])[:2]
+    metrics = [catalog.metric_for_plan(str(metric)) for metric, _ in moves]
+    if len(moves) < 2 or any(m is None for m in metrics):
+        return None, "divergence needs two catalog metrics"
+    if metrics[0].fact != metrics[1].fact:  # type: ignore[union-attr]
+        return None, "divergence metrics come from different tables"
+    splits = [d for d in spec.dimensions if d not in _TIME]
+    if len(splits) != 1:
+        return None, "divergence needs exactly one business split"
+    return (
+        spec.model_copy(
+            update={
+                "analysis": "divergence",
+                "metrics": [m.id for m in metrics],  # type: ignore[union-attr]
+                "directions": [str(direction) for _, direction in moves],
+                "dimensions": splits,
+                "limit": 100,
+            }
+        ),
+        "",
+    )
 
 
 def compile_v2(plan: QuestionPlan, question: str, catalog: Catalog) -> V2Compiled:
@@ -205,6 +228,10 @@ def compile_v2(plan: QuestionPlan, question: str, catalog: Catalog) -> V2Compile
         spec = assist_spec(plan, catalog)
     except Exception as exc:  # the v1 path still answers; never fail the turn here
         return V2Compiled(sql=None, reason=f"plan not mappable: {exc}")
+    if plan.analysis == "divergence":
+        spec, why = _divergence_spec(plan, spec, catalog)
+        if spec is None:
+            return V2Compiled(sql=None, analysis="divergence", reason=why)
     lost = _lost_in_mapping(plan, spec, catalog)
     if lost:
         return V2Compiled(sql=None, spec=spec, analysis=spec.analysis, reason=lost)
@@ -279,6 +306,8 @@ def narrate_v2(
     compiled: V2Compiled, columns: list[str], rows: list[dict[str, Any]]
 ) -> str | None:
     """Business summary for analyses the generic chat narrator doesn't understand."""
+    if compiled.analysis == "divergence" and compiled.query is not None:
+        return _narrate_divergence(compiled, rows)
     if not compiled.custom_narration or compiled.query is None or not rows:
         return None
     metric_label = compiled.metric_label or "The metric"
@@ -294,6 +323,42 @@ def narrate_v2(
     if story is None:
         return None
     return " ".join([story.summary, *story.highlights]).strip()
+
+
+def _narrate_divergence(compiled: V2Compiled, rows: list[dict[str, Any]]) -> str:
+    """'4 models had revenue up while units fell (... vs the period before). Largest: X.'"""
+    query, spec = compiled.query, compiled.spec
+    assert query is not None and spec is not None
+    title = query.title.split(" (")[0]  # "Revenue rose while units sold fell, by model"
+    what, _, split = title.lower().partition(", by ")
+    period = next((n.removeprefix("Compares the ").rstrip(".") for n in compiled.notes
+                   if n.startswith("Compares the ")), "")
+    scope = f" ({period})" if period else ""
+    plural = split + ("s" if split and not split.endswith("s") else "")
+    if not rows:
+        return f"No {split or 'value'} matched: {what}{scope}."
+    label_col = query.category_columns[0] if query.category_columns else next(iter(rows[0]))
+    first, second = (f"{m}_change_pct" for m in _divergence_aliases(rows[0]))
+    top = rows[0]
+    count = len(rows)
+    summary = f"{count} {plural if count != 1 else split} matched: {what}{scope}."
+    lead = (
+        f" Biggest move: {top.get(label_col)} ({_pct(top.get(first))} vs "
+        f"{_pct(top.get(second))})."
+    )
+    return summary + lead
+
+
+def _divergence_aliases(row: dict[str, Any]) -> list[str]:
+    return [key.removesuffix("_change_pct") for key in row if key.endswith("_change_pct")][:2]
+
+
+def _pct(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    return f"{number:+.2f}%" if abs(number) < 0.1 else f"{number:+.1f}%"  # small moves stay visible
 
 
 def choose_sql(
