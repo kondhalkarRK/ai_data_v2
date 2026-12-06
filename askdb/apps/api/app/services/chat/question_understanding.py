@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import timedelta
 from typing import Literal
 
 from app.core.config import Industry
+from app.services.chat.chat_vocabulary import all_vocabularies, load_chat_vocabulary
 from app.services.chat.time_periods import Period, parse_period
 
 IntentKind = Literal[
@@ -93,6 +94,15 @@ class ExtractedFilter:
         return self.values or (self.value,)
 
 
+def names_several_values(filt: ExtractedFilter) -> bool:
+    """Several values the user typed ("Tata and Kia"), not one family word that expands
+    to several ("SUVs" -> SUV, Compact SUV, Mid SUV, Premium SUV)."""
+    if len(filt.all_values) < 2:
+        return False
+    phrases = [p for p in (filt.matched_text or "").split(", ") if p.strip()]
+    return len(phrases) != 1
+
+
 _FILTER_OPERATORS = {"=", "!=", "<>", ">", ">=", "<", "<=", "IN"}
 
 
@@ -139,6 +149,9 @@ class QuestionPlan:
     default_dimension: str | None = None
     # "Increasing revenue but decreasing units": [(metric, "up"), (metric, "down")].
     divergence: list[tuple[str, str]] = field(default_factory=list)
+    # The rows the answer showed ("these dealers" in a follow-up): their dimension and labels.
+    result_dimension: str | None = None
+    result_values: tuple[str, ...] = ()
 
     @property
     def has_time_scope(self) -> bool:
@@ -206,12 +219,39 @@ _GROWTH_RANK = re.compile(
     r"falling)\b|\b(?:growing|declining|shrinking|falling)\s+(?:the\s+)?(?:fastest|most)\b|"
     r"\b(?:highest|biggest|top|best|largest|strongest|lowest|worst|weakest)\s+growth\b|"
     r"\b(?:biggest|largest|steepest|sharpest)\s+(?:decline|drop|fall)s?\b|"
+    r"\b(?:grew|increased|rose|improved|declined|dropped|fell|shrank)\s+(?:the\s+)?"
+    r"(?:most|fastest|least)\b|"
+    r"\b(?:biggest|largest|highest)\s+(?:increase|gain|jump|rise)s?\b|"
     r"\b(?:which|what)\s+\w+(?:\s+\w+)?\s+(?:are|is|have|has|show|shows)\s+"
     r"(?:growing|declining|increasing|decreasing|falling|shrinking|dropping)\b|"
     r"\b(?:with|showing)\s+(?:growing|declining|increasing|decreasing|falling|shrinking)\s+"
     r"(?!\w+\s+(?:but|while|and|yet)\b)",
     re.I,
 )
+_WHY = re.compile(
+    r"\bwhy\b|"
+    r"\bwhat\s+(?:drove|drives|is\s+driving|was\s+driving|caused|causes|is\s+behind|was\s+behind|"
+    r"explains)\b|"
+    r"\b(?:drivers?|reasons?|causes?)\s+(?:of|for|behind)\b|"
+    r"\bcontribut\w*\s+(?:the\s+)?(?:most\s+)?to\s+(?:the\s+)?(?:growth|increase|rise|decline|drop|"
+    r"fall|change)\b|"
+    r"\bexplain\s+(?:the\s+)?(?:drop|dip|rise|increase|decline|change|growth|fall)\b",
+    re.I,
+)
+
+
+def _driver_split(plan: QuestionPlan) -> list[str]:
+    """The pack's first driver split that the question doesn't pin to one value."""
+    vocab = load_chat_vocabulary(plan.industry)
+    leaf_to_dim = vocab.filter_dimensions or {}
+    pinned = {
+        leaf_to_dim.get(f.column.rsplit(".", 1)[-1], f.column.rsplit(".", 1)[-1])
+        for f in plan.filters
+        if f.operator == "="
+    }
+    return [next((d for d in vocab.driver_splits if d not in pinned), "")] if vocab.driver_splits else []
+
+
 _DECLINE = re.compile(
     r"\b(declin\w*|decreas\w*|shrink\w*|falling|drop\w*|lowest\s+growth|worst\s+growth|"
     r"weakest\s+growth)\b",
@@ -324,26 +364,19 @@ _ABOVE_AVERAGE = re.compile(
 )
 _PER_GROUP = re.compile(r"\b(?:within\s+)?each\b|\bper\s+(?!cent\b)", re.I)
 
-_SALESPERSON = re.compile(
-    r"\b(salesperson|salespersons|salespeople|sales\s*rep|sales\s*reps|"
-    r"sales\s*executive|sales\s*consultant|sales\s*advisor|salesman|salesmen|"
-    r"who\s+sold)\b",
-    re.I,
-)
-_DEALER = re.compile(
-    r"\b(dealer|dealers|dealership|dealerships|showroom|showrooms|outlet|outlets)\b",
-    re.I,
-)
-_VEHICLE = re.compile(
-    r"\b(car|cars|vehicle|vehicles|model|models|automobile|automobiles|carline)\b",
-    re.I,
-)
-_REGION = re.compile(r"\b(region|regions|geo|geography|market|city|cities)\b", re.I)
-_BRAND_WORD = re.compile(
-    r"\b(brand|brands|make|makes|manufacturer|manufacturers|oem|oems|carmakers?|automakers?)\b",
-    re.I,
-)
-_MODEL_WORD = re.compile(r"\b(models?|carlines?|variants?)\b", re.I)
+_NEVER = re.compile(r"(?!x)x")
+
+
+def _words(industry: Industry, entity: str) -> re.Pattern[str]:
+    """The pack's words for an entity (chat_vocabulary.yaml `entity_words`)."""
+    return load_chat_vocabulary(industry).entity(entity) or _NEVER
+
+
+def _vehicle_columns(industry: Industry) -> frozenset[str]:
+    """Filter columns naming the thing sold (chat_vocabulary.yaml `entity_columns.vehicle`)."""
+    return (load_chat_vocabulary(industry).entity_columns or {}).get("vehicle", frozenset())
+
+
 _MARKET_SHARE = re.compile(
     r"\bmarket\s+share\b|\bshare\s+of\s+(?:the\s+)?market\b|\b(?:brand|make|segment)\s+share\b|"
     r"\bshare\s+(?:by|per|of\s+each)\s+(?:brand|make|manufacturer)\b",
@@ -354,23 +387,14 @@ _YEAR_LITERAL = re.compile(r"\b(20[12]\d)\b")
 _YEAR_RANGE = re.compile(r"\b(20[12]\d)\s*(?:-|\u2013|to|through|till|until)\s*(20[12]\d)\b", re.I)
 _THIS_YEAR = re.compile(r"\b(this|current)\s+year\b|\bytd\b|\byear\s+to\s+date\b", re.I)
 _LAST_YEAR_PHRASE = re.compile(r"\b(last|previous|prior)\s+year\b", re.I)
-_SALES_TREND_ONLY = re.compile(
-    r"^(?:show\s+(?:me\s+)?|what\s+is\s+(?:the\s+)?|give\s+me\s+)?(?:the\s+)?(?:overall\s+)?"
-    r"(?:sales\s+trends?|trends?|trend\s+of\s+sales|sales\s+over\s+time)$",
-    re.I,
+_PLAN_WORDS = re.compile(
+    r"\b(?:targets?|quotas?|forecast(?:s|ed)?|projections?|outlook)\b", re.I
 )
 _TIME_DIMS = ("month", "quarter", "half", "year")
-# Filter column -> GROUP BY dimension when several values are compared.
+# Filter column -> GROUP BY dimension when several values are compared. Packs add their
+# own in chat_vocabulary.yaml (`filter_dimensions`); merged in below.
 FILTER_DIMENSION: dict[str, str] = {
-    "make": "make",
-    "model": "model",
-    "car_type": "car_type",
-    "engine_type": "engine_type",
-    "city": "city",
     "region_name": "region",
-    "colour_name": "colour",
-    "state_code": "state",
-    "dealer_grade": "dealer_grade",
     "state_name": "state",
     "product_name": "product",
     "line_of_business": "line_of_business",
@@ -386,7 +410,6 @@ FILTER_DIMENSION: dict[str, str] = {
 # Dimensions answering the same business question as an entity default: a named
 # colour or fuel grouping replaces the default model list.
 _DIMENSION_FAMILY: dict[str, frozenset[str]] = {
-    "model": frozenset({"make", "model", "car_type", "engine_type", "colour"}),
     "region": frozenset({"region", "city", "state"}),
     "product": frozenset({"product", "product_family", "line_of_business", "coverage_type"}),
     "agent": frozenset({"agent", "channel", "branch"}),
@@ -394,47 +417,27 @@ _DIMENSION_FAMILY: dict[str, frozenset[str]] = {
 }
 # Words after "per / within each / for each" that name the ranking partition.
 _SCOPE_WORDS: dict[str, str] = {
-    "make": "make", "makes": "make", "brand": "make", "brands": "make",
-    "manufacturer": "make", "oem": "make", "model": "model", "models": "model",
-    "segment": "car_type", "type": "car_type", "body": "car_type", "fuel": "engine_type",
-    "colour": "colour", "color": "colour", "region": "region", "city": "city",
-    "state": "state", "dealer": "dealer", "year": "year", "quarter": "quarter",
-    "month": "month", "product": "product", "category": "product_family",
+    "region": "region", "city": "city", "state": "state",
+    "year": "year", "quarter": "quarter", "month": "month",
+    "product": "product", "category": "product_family",
     "lob": "line_of_business", "line": "line_of_business", "channel": "channel",
     "branch": "branch", "agent": "agent",
 }  # fmt: skip
+for _vocab in all_vocabularies():
+    FILTER_DIMENSION.update(_vocab.filter_dimensions or {})
+    _DIMENSION_FAMILY.update(_vocab.dimension_families or {})
+    _SCOPE_WORDS.update(_vocab.scope_words or {})
 _SCOPE = re.compile(r"\b(?:within\s+each|for\s+each|in\s+each|within|per|each)\s+(\w+)", re.I)
 _MOVING_WINDOW = re.compile(r"\b(\d{1,2})[-\s]*(?:month|period|point)s?\s+(?:moving|rolling)\b", re.I)
-# Case-sensitive so the article in "a grade" is never read as grade A.
-_DEALER_GRADE = re.compile(r"\b[Gg]rade[-\s]+([ABCabc])\b|\b([ABC])[-\s]+[Gg]rade\b")
 _BY_WORD = re.compile(r"\b(by|per|each|across|every|wise|breakdown|split)\b", re.I)
 _FRAUD = re.compile(r"\bfraud(?:ulent)?\b|\bsuspicious\b", re.I)
-_VEHICLE_ENUM = re.compile(
-    r"\b(?:which|what)\s+(?:all\s+)?(?:the\s+)?(?:car|cars|vehicle|vehicles|model|models)\b|"
-    r"\b(?:list|show)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:car|cars|vehicle|vehicles|model|models)\b|"
-    r"\b(?:car|cars|vehicle|vehicles|model|models)\s+(?:that|which)\s+"
-    r"(?:have|has|are|come|were|use|uses)\b",
-    re.I,
-)
 _ENUM_ANALYTICS = re.compile(
     r"\b(?:revenue|sales\s+value|turnover|units?|volume|orders?|trend|growth|"
     r"market\s+share|top|best|highest|lowest|most|least|selling|sold)\b",
     re.I,
 )
 
-# Seeded car_type values (automotive.dim_carline.car_type).
-_BODY_STYLES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(sedans?|saloons?)\b", re.I), "Sedan"),
-    (re.compile(r"\b(suvs?|sport\s+utility|crossovers?)\b", re.I), "SUV"),
-    (re.compile(r"\b(hatchbacks?|hatch)\b", re.I), "Hatchback"),
-    (re.compile(r"\b(muvs?)\b", re.I), "MUV"),
-    (re.compile(r"\b(coupes?)\b", re.I), "Coupe"),
-]
-
-_EV = re.compile(r"\b(ev|evs|electric(?:\s+vehicle|\s+car)?s?|battery\s+electric|bev)\b", re.I)
-
-
-def _metric_from_question(q: str) -> MetricKind:
+def _metric_from_question(industry: Industry, q: str) -> MetricKind:
     if _UNITS.search(q) or _SELLING.search(q):
         return "units"
     if re.search(r"\b(orders?|transactions?)\b", q, re.I):
@@ -442,7 +445,7 @@ def _metric_from_question(q: str) -> MetricKind:
     if _REVENUE.search(q):
         return "revenue"
     # "sales" is revenue unless it names a person (salesperson, sales rep).
-    if re.search(r"\bsales\b", q, re.I) and not _SALESPERSON.search(q):
+    if re.search(r"\bsales\b", q, re.I) and not _words(industry, "salesperson").search(q):
         return "revenue"
     return "unknown"
 
@@ -451,60 +454,25 @@ def _normalized_ask(question: str) -> str:
     return re.sub(r"\s+", " ", (question or "").strip().lower()).strip(" ?.!")
 
 
-_BARE_SALES = {
-    "sales",
-    "show sales",
-    "show me sales",
-    "give me sales",
-    "what is sales",
-    "what's sales",
-}
-_BARE_PERFORMANCE = {
-    "performance",
-    "show performance",
-    "show me performance",
-    "how is performance",
-}
-_BARE_GROWTH = {
-    "growth",
-    "show growth",
-    "show me growth",
-    "what is growth",
-}
-
-
-def _extract_body_filters(q: str) -> list[ExtractedFilter]:
+def _rule_filters(industry: Industry, q: str) -> list[ExtractedFilter]:
+    """Words that always mean one value (chat_vocabulary.yaml `value_rules`)."""
     out: list[ExtractedFilter] = []
-    for pattern, value in _BODY_STYLES:
-        if pattern.search(q):
+    for rule in load_chat_vocabulary(industry).value_rules:
+        if match := rule.pattern.search(q):
+            value = rule.value_for(match)
             out.append(
                 ExtractedFilter(
-                    column="automotive.dim_carline.car_type",
+                    column=rule.column,
                     operator="=",
                     value=value,
-                    label=f"Car type = {value}",
+                    label=rule.label.replace("{value}", value),
                 )
             )
-    if _EV.search(q):
-        out.append(
-            ExtractedFilter(
-                column="automotive.dim_carline.engine_type",
-                operator="=",
-                value="Electric",
-                label="Engine type = Electric",
-            )
-        )
     return out
 
 
+# Fallback for packs whose chat_vocabulary.yaml has no `vague_options` (automotive's do).
 VAGUE_OPTIONS: dict[Industry, tuple[str, ...]] = {
-    Industry.AUTOMOTIVE: (
-        "Total Revenue",
-        "Total Units Sold",
-        "Total Orders",
-        "Revenue trend by month",
-        "Revenue by region",
-    ),
     Industry.INSURANCE: (
         "Total written premium",
         "Written premium trend by month",
@@ -534,6 +502,15 @@ def _limit_from_question(q: str) -> int:
     return 20
 
 
+def _default_reading(industry: Industry, question: str) -> tuple[str, str] | None:
+    """The question a bare "sales" / "performance" stands for, from the pack's vocabulary."""
+    normalized = _normalized_ask(question)
+    for default in load_chat_vocabulary(industry).default_readings:
+        if default.matches(normalized):
+            return default.reading, default.note
+    return None
+
+
 def understand_question(
     industry: Industry,
     question: str,
@@ -549,10 +526,19 @@ def understand_question(
             metric="unknown",
         )
 
-    if industry is Industry.AUTOMOTIVE:
-        plan = _understand_automotive(q, value_filters or [])
+    default_note = None
+    if not value_filters:
+        # Defaults policy (answer instead of asking): a bare "sales" / "performance" has a
+        # sensible reading. Answer it and say what was assumed, so a follow-up can redirect.
+        reading = _default_reading(industry, q)
+        if reading is not None:
+            q, default_note = reading
+    if load_chat_vocabulary(industry).entity_words:
+        plan = _understand_entities(industry, q, value_filters or [])
     else:
         plan = _understand_insurance(q)
+    if default_note:
+        plan.notes.append(default_note)
     plan.order_direction = "asc" if _LOWEST.search(q) else "desc"
     plan.filters = _merge_filters(plan.filters, value_filters or [])
     _apply_value_inference(plan, q)
@@ -565,7 +551,9 @@ def understand_question(
         and _VAGUE_ASK.search(q)
     ):
         plan.intent = "ambiguous"
-        plan.ambiguity_options = list(VAGUE_OPTIONS[industry])
+        plan.ambiguity_options = list(
+            load_chat_vocabulary(industry).vague_options or VAGUE_OPTIONS.get(industry, ())
+        )
         plan.notes.append("No metric was named; offering the main measures.")
     if not plan.is_ambiguous:
         _apply_vehicle_enumeration(plan, q)
@@ -575,13 +563,30 @@ def understand_question(
     return plan
 
 
+def _same_window_other_years(period: Period, question: str) -> Period:
+    """"Jan-Mar 2025 vs Jan-Mar 2024": the same months in every year the question names."""
+    if period.start is None or period.end is None:
+        return period
+    last_day = period.end - timedelta(days=1)
+    if period.start.year != last_day.year:
+        return period
+    years = sorted({int(y) for y in _YEAR_LITERAL.findall(question)} | {period.start.year})
+    if len(years) < 2:
+        return period
+    window = period.label.removesuffix(f" {period.start.year}")
+    label = f"{window} of {', '.join(str(y) for y in years)}"
+    return Period(label, period.start, period.end, years=tuple(years))
+
+
 def _apply_time_scope(plan: QuestionPlan, question: str) -> None:
     """Quarter / FY / month / relative period, a single year, or several years."""
     if plan.analysis == "year_window_compare":
         return
     period = parse_period(question)
     if period is not None:
-        plan.period = period
+        plan.period = _same_window_other_years(period, question)
+        if plan.period.years and not any(d in plan.dimensions for d in _TIME_DIMS):
+            plan.dimensions.insert(0, "year")
         plan.year_filter = None
         return
     if plan.year_filter is not None:
@@ -597,10 +602,12 @@ def _apply_time_scope(plan: QuestionPlan, question: str) -> None:
         if not any(d in plan.dimensions for d in _TIME_DIMS):
             plan.dimensions.insert(0, "year")
         plan.period = Period(", ".join(str(y) for y in years), years=tuple(years))
+    # Relative years count back from the latest loaded date, not the server clock: in early
+    # January "this year" would otherwise be an empty year.
     elif _THIS_YEAR.search(question):
-        plan.year_filter = datetime.now().year
+        plan.period = Period("this year", relative="ytd")
     elif _LAST_YEAR_PHRASE.search(question):
-        plan.year_filter = datetime.now().year - 1
+        plan.period = Period("last year", relative="last_year")
 
 
 def _ensure_time_axis(plan: QuestionPlan, question: str) -> None:
@@ -642,14 +649,18 @@ def _asks_colour_breakdown(question: str) -> bool:
 
 def _is_vehicle_enumeration(question: str, plan: QuestionPlan) -> bool:
     """Questions that list cars/models matching filters, not KPI trends or rankings."""
-    if plan.industry is not Industry.AUTOMOTIVE or plan.is_ambiguous:
+    vehicle = _words(plan.industry, "vehicle")
+    if vehicle is _NEVER or plan.is_ambiguous:
         return False
+    words = vehicle.pattern
+    listing = re.search(
+        rf"\b(?:which|what|list|show)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:{words})|"
+        rf"(?:{words})\s+(?:that|which)\s+(?:have|has|are|come|were|use|uses)\b",
+        question,
+        re.I,
+    )
     if not (
-        _VEHICLE_ENUM.search(question)
-        or (
-            _VEHICLE.search(question)
-            and re.search(r"\b(?:which|what|list)\b", question, re.I)
-        )
+        listing or (vehicle.search(question) and re.search(r"\b(?:which|what|list)\b", question, re.I))
     ):
         return False
     if _TOP.search(question) or _TREND.search(question) or _GROWTH_RANK.search(question):
@@ -690,8 +701,9 @@ def _apply_business_shape(plan: QuestionPlan, question: str) -> None:
     dims = plan.dimensions
     _apply_time_scope(plan, question)
 
-    # Several named values of one column (MG and Maruti) are compared side by side.
-    compared = [f for f in plan.filters if len(f.all_values) > 1]
+    # Several named values of one column (MG and Maruti) are compared side by side; a family
+    # word ("SUV" = four body types) is one filter, not a comparison.
+    compared = [f for f in plan.filters if names_several_values(f)]
     for filt in compared:
         key = FILTER_DIMENSION.get(filt.column.rsplit(".", 1)[-1])
         if key and key not in dims:
@@ -741,6 +753,11 @@ def _apply_business_shape(plan: QuestionPlan, question: str) -> None:
         plan.intent = "ranking"
     if plan.metric == "unknown" and (plan.filters or dims):
         plan.metric = "units" if _SELLING.search(question) else "revenue"
+    plan_metric = load_chat_vocabulary(plan.industry).plan_metric
+    if plan.metric == "unknown" and plan_metric and _PLAN_WORDS.search(question):
+        # "Are we hitting target?" / "forecast": the pack names the default plan measure.
+        plan.metric = plan_metric  # type: ignore[assignment]
+        plan.notes.append(f"Measured on {plan_metric}; ask for units to switch.")
     if plan.entity == "unknown" and plan.metric != "unknown":
         plan.entity = "metric_only"
     if plan.intent == "unknown" and plan.metric != "unknown":
@@ -750,6 +767,28 @@ def _apply_business_shape(plan: QuestionPlan, question: str) -> None:
 def _append_unique(items: list[str], value: str) -> None:
     if value not in items:
         items.append(value)
+
+
+_BY_LIST = re.compile(
+    r"\b(?:by|per)\s+(?P<list>[^.?;]+?)"
+    r"(?=$|[.?;]|\s+(?:in|for|during|from|where|with|over|since|between|last|this|vs|versus)\b)"
+)
+_LIST_SEP = re.compile(r"\s*(?:,|&|\band\b)\s*")
+
+
+def _listed_splits(question: str) -> list[tuple[int, str]]:
+    """Items after the first in a "by X and Y, Z" list, with their position in the question."""
+    items: list[tuple[int, str]] = []
+    for match in _BY_LIST.finditer(question):
+        parts = _LIST_SEP.split(match.group("list"))
+        if len(parts) < 2:
+            continue
+        offset = match.start("list")
+        for part in parts[1:]:
+            part = part.strip()
+            if part and len(part.split()) <= 3:
+                items.append((question.find(part, offset), part))
+    return items
 
 
 def _explicit_dimensions(industry: Industry, question: str) -> list[str]:
@@ -762,44 +801,18 @@ def _explicit_dimensions(industry: Industry, question: str) -> list[str]:
         ("quarter", r"\bquarterly\b|\bby\s+quarter\b|\bper\s+quarter\b|\bqtr\b|\bqtrs\b"),
         (
             "half",
+            # "past half year" is a period (last 6 months), not a half-yearly split.
+            r"(?<!last\s)(?<!past\s)(?<!previous\s)(?<!this\s)"
             r"\b(?:half[\s-]?year(?:ly)?|bi[\s-]?annual(?:ly)?|semi[\s-]?annual(?:ly)?|"
             r"biannual(?:ly)?|by\s+half)\b",
         ),
         ("year", r"\byearly\b|\bby\s+year\b|\bper\s+year\b|\beach\s+year\b|\byear[-\s]*over[-\s]*year\b|\byoy\b"),
     ]
-    if industry is Industry.AUTOMOTIVE:
-        patterns.extend(
-            [
-                (
-                    "car_type",
-                    r"\bcar\s+types?\b|\bvehicle\s+types?\b|\bbody\s+(?:style|type)s?\b|\bsegments?\b",
-                ),
-                ("colour", r"\bpaint\s+colou?r\b|\bcolou?rs?\b|\bpaint\b"),
-                ("engine_type", r"\bfuel(?:\s+types?)?\b|\bengine\s+types?\b|\bpowertrains?\b"),
-                (
-                    "make",
-                    r"\bbrands?\b|\bmakes?\b|\bmanufacturers?\b|\boems?\b|\bcarmakers?\b|\bautomakers?\b",
-                ),
-                (
-                    "model",
-                    r"\bmodels?\s+with\b|\bmodels?\s+(?:that|where|showing|having)\b|"
-                    r"\bby\s+model\b|\bmodels?\s+(?:per|within\s+each|in\s+each|for\s+each)\b|\beach\s+model\b",
-                ),
-                ("dealer", r"\bdealers?\b"),
-                ("salesperson", r"\bsalespersons?\b|\bsalespeople\b|\bsales\s*rep\b"),
-                (
-                    "region",
-                    r"\b(?:by|per|across|which|each)\s+regions?\b|\bregions\b|\bregion[-\s]?wise\b|"
-                    r"\bregional\s+average\b",
-                ),
-                (
-                    "city",
-                    r"\b(?:by|per|across|which|each|every)\s+cit(?:y|ies)\b|\bcities\b|\bcity[-\s]?wise\b",
-                ),
-                ("state", r"\bstates?\b|\bstate[-\s]?wise\b"),
-            ]
-        )
-    else:
+    # The domain's own splits come from its pack (chat_vocabulary.yaml `dimension_words`).
+    domain_words = load_chat_vocabulary(industry).dimension_words
+    if domain_words:
+        patterns.extend((name, regex.pattern) for name, regex in domain_words)
+    else:  # packs without `dimension_words` yet
         patterns.extend(
             [
                 ("product", r"\bproducts?\b"),
@@ -825,9 +838,15 @@ def _explicit_dimensions(industry: Industry, question: str) -> list[str]:
         match = re.search(pattern, q, re.I)
         if match:
             hits.append((match.start(), name))
+    # "by make and month", "by dealer, model": each listed item reads as its own "by <item>".
+    for start, item in _listed_splits(q):
+        for name, pattern in patterns:
+            if all(n != name for _, n in hits) and re.search(pattern, f"by {item}", re.I):
+                hits.append((start, name))
+                break
     for _, name in sorted(hits):
         _append_unique(dimensions, name)
-    if industry is Industry.AUTOMOTIVE and "colour" in dimensions and not _asks_colour_breakdown(
+    if "colour" in dimensions and not _asks_colour_breakdown(
         question
     ):
         if re.search(r"\b(?:has|have|with|in)\s+.+\s+colou?r\b", question, re.I):
@@ -900,8 +919,10 @@ def _enrich_analytical_plan(plan: QuestionPlan, question: str) -> None:
         dimensions.append(default)
         plan.default_dimension = default
     elif plan.entity == "vehicle" and not any(
-        d in {"make", "model", "car_type", "engine_type"} for d in dimensions
-    ) and not any("dim_carline" in f.column for f in plan.filters):
+        FILTER_DIMENSION.get(c) == d for c in _vehicle_columns(plan.industry) for d in dimensions
+    ) and not any(
+        f.column.rsplit(".", 1)[-1] in _vehicle_columns(plan.industry) for f in plan.filters
+    ):
         # "Which colour sells most" is a colour ranking, not a vehicle list.
         plan.entity = "metric_only"
 
@@ -918,7 +939,7 @@ def _enrich_analytical_plan(plan: QuestionPlan, question: str) -> None:
         plan.intent = "comparison"
         time_dims = [d for d in dimensions if d in _TIME_DIMS]
         plan.dimensions = [d for d in dimensions if d not in _TIME_DIMS]
-        if _MODEL_WORD.search(question) and "model" not in plan.dimensions:
+        if _words(plan.industry, "model").search(question) and "model" not in plan.dimensions:
             plan.dimensions.insert(0, "model")
             plan.entity = "vehicle"
         if time_dims:
@@ -934,6 +955,21 @@ def _enrich_analytical_plan(plan: QuestionPlan, question: str) -> None:
             )
         plan.limit = 20
         return
+    if _WHY.search(question) and plan.metric != "unknown":
+        # "Why did revenue fall?" -> what moved it most between the two periods, by the
+        # pack's driver split. Only drivers the data shows are named; none are invented.
+        splits = [d for d in dimensions if d not in _TIME_DIMS] or _driver_split(plan)
+        if splits:
+            plan.analysis = "growth_ranking"
+            plan.intent = "ranking"
+            plan.order_direction = "asc" if _DECLINE.search(question) else "desc"
+            plan.dimensions = splits[:1]
+            plan.time_grain = None
+            plan.notes.append(
+                "Answered with what changed most between this period and the one before. "
+                "The data shows where the change came from, not the business reason behind it."
+            )
+            return
     if _GROWTH_RANK.search(question):
         plan.analysis = "growth_ranking"
         plan.intent = "ranking"
@@ -1042,7 +1078,16 @@ def _merge_filters(
                 source=first.source,
                 values=values,
                 match_type=first.match_type,
-                matched_text=first.matched_text,
+                # Keep every phrase the values came from: one phrase ("SUVs") is a family
+                # word, several ("Tata", "Kia") are values the user compared.
+                matched_text=", ".join(
+                    dict.fromkeys(
+                        phrase
+                        for item in items
+                        for phrase in (item.matched_text or "").split(", ")
+                        if phrase.strip()
+                    )
+                ),
                 confidence=min(item.confidence for item in items),
             )
         )
@@ -1052,15 +1097,19 @@ def _merge_filters(
 def _apply_value_inference(plan: QuestionPlan, question: str) -> None:
     """Promote a plan when a live dictionary value supplies the missing entity."""
     columns = {f.column.casefold() for f in plan.filters}
-    if plan.industry is Industry.AUTOMOTIVE:
-        if any("dim_carline" in col for col in columns) and plan.entity == "unknown":
+    vocab = load_chat_vocabulary(plan.industry)
+    if vocab.entity_columns:
+        implied = {vocab.entity_of_column(col) for col in columns}
+        if "vehicle" in implied and plan.entity == "unknown":
             # A named brand/model alone ("Maruti") asks for its performance, not a
             # model leaderboard; only vehicle/ranking words make it a vehicle list.
-            vehicle_ask = bool(_VEHICLE.search(question) or _TOP.search(question))
+            vehicle_ask = bool(
+                _words(plan.industry, "vehicle").search(question) or _TOP.search(question)
+            )
             plan.entity = "vehicle" if vehicle_ask else "metric_only"
             if plan.entity == "metric_only" and plan.metric == "unknown":
                 plan.metric = "units" if _SELLING.search(question) else "revenue"
-        elif any("dim_region" in col for col in columns) and plan.entity == "unknown":
+        elif "region" in implied and plan.entity == "unknown":
             plan.entity = "region"
         if plan.entity != "unknown" and plan.intent == "unknown":
             plan.intent = "ranking" if _TOP.search(question) else "aggregation"
@@ -1084,100 +1133,28 @@ def _apply_value_inference(plan: QuestionPlan, question: str) -> None:
             plan.intent = "ranking" if _TOP.search(question) else "aggregation"
 
 
-def _understand_automotive(
-    q: str, value_filters: list[ExtractedFilter] | None = None
+def _understand_entities(
+    industry: Industry, q: str, value_filters: list[ExtractedFilter] | None = None
 ) -> QuestionPlan:
-    normalized = _normalized_ask(q)
-    if _SALES_TREND_ONLY.match(normalized) and not value_filters:
-        return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
-            intent="ambiguous",
-            entity="metric_only",
-            metric="unknown",
-            ambiguity_options=[
-                "Total revenue trend by month",
-                "Units sold trend by month",
-                "Revenue by brand by year",
-                "Maruti Suzuki sales trend",
-            ],
-            notes=["A sales trend needs a scope: all brands, one brand, or a metric."],
-        )
-    if normalized in _BARE_SALES:
-        return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
-            intent="ambiguous",
-            entity="metric_only",
-            metric="unknown",
-            ambiguity_options=[
-                "Total Revenue",
-                "Total Units Sold",
-                "Total Orders",
-                "Revenue trend by month",
-                "Revenue by region",
-            ],
-            notes=["Sales was not specific enough to choose a metric."],
-        )
-    if normalized in _BARE_PERFORMANCE:
-        return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
-            intent="ambiguous",
-            entity="unknown",
-            metric="unknown",
-            ambiguity_options=[
-                "Dealer performance",
-                "Best performing region",
-                "Top selling car by units",
-                "Top salesperson",
-            ],
-            notes=["Performance needs a business entity."],
-        )
-    if normalized in _BARE_GROWTH:
-        return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
-            intent="ambiguous",
-            entity="metric_only",
-            metric="unknown",
-            ambiguity_options=[
-                "Revenue growth by month",
-                "Order growth by month",
-                "Quantity sold growth by month",
-            ],
-            notes=["Growth needs a metric."],
-        )
+    """Rule reading for packs that list `entity_words` (the words come from the pack)."""
+    salesperson, dealer = _words(industry, "salesperson"), _words(industry, "dealer")
+    vehicle, region = _words(industry, "vehicle"), _words(industry, "region")
+    brand_word, model_word = _words(industry, "brand"), _words(industry, "model")
 
-    metric = _metric_from_question(q)
-    filters = _extract_body_filters(q)
-    if grade := _DEALER_GRADE.search(q):
-        value = (grade.group(1) or grade.group(2)).upper()
-        filters.append(
-            ExtractedFilter(
-                column="automotive.dim_dealer.dealer_grade",
-                operator="=",
-                value=value,
-                label=f"Dealer grade = {value}",
-            )
-        )
-    if re.search(r"\bmumbai\b", q, re.I):
-        filters.append(
-            ExtractedFilter(
-                column="automotive.dim_region.city",
-                operator="=",
-                value="Mumbai",
-                label="City = Mumbai",
-            )
-        )
+    metric = _metric_from_question(industry, q)
+    filters = _rule_filters(industry, q)
     limit = _limit_from_question(q)
     hits: list[str] = []
     notes: list[str] = []
 
     # Entity priority: salesperson and dealer must beat vehicle/selling heuristics.
-    if _SALESPERSON.search(q):
+    if salesperson.search(q):
         hits.append("Salesperson")
         if metric == "unknown":
             metric = "units"
-        notes.append("Salesperson is dim_salesman (person), not dealer.")
+        notes.append("Salesperson means the person who sold, not the dealer.")
         return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
+            industry=industry,
             intent="ranking" if _TOP.search(q) else "aggregation",
             entity="salesperson",
             metric=metric,
@@ -1187,13 +1164,13 @@ def _understand_automotive(
             notes=notes,
         )
 
-    if _DEALER.search(q):
+    if dealer.search(q):
         hits.append("Dealer")
         if metric == "unknown":
             metric = "revenue" if _REVENUE.search(q) or not _SELLING.search(q) else "units"
-        notes.append("Dealer is dim_dealer (outlet), not salesperson.")
+        notes.append("Dealer means the outlet, not the salesperson.")
         return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
+            industry=industry,
             intent="ranking" if _TOP.search(q) else "aggregation",
             entity="dealer",
             metric=metric,
@@ -1203,85 +1180,63 @@ def _understand_automotive(
             notes=notes,
         )
 
-    if _BRAND_WORD.search(q) and not _MODEL_WORD.search(q):
-        # Brand questions group by dim_carline.make ("Top brand by revenue").
+    if brand_word.search(q) and not model_word.search(q):
+        # Brand questions group by make ("Top brand by revenue").
         hits.append("Brand")
         if metric == "unknown":
             metric = "units" if _SELLING.search(q) else "revenue"
         return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
+            industry=industry,
             intent="ranking" if _TOP.search(q) else "aggregation",
             entity="metric_only",
             metric=metric,
             filters=filters,
             limit=limit if _TOP.search(q) else 20,
             glossary_hits=hits,
-            notes=["Brand means dim_carline.make."],
+            notes=["Brand means the make."],
         )
 
-    if _REGION.search(q) and (_TOP.search(q) or _TREND.search(q) or True):
-        if _VEHICLE.search(q) or _SELLING.search(q) or filters:
-            # region + vehicle still vehicle-ranked by region handled elsewhere
-            pass
-        elif not _VEHICLE.search(q) and (
-            _TOP.search(q) or re.search(r"\bperform", q, re.I)
-        ):
-            hits.append("Region")
-            if metric == "unknown":
-                metric = "revenue" if re.search(r"\bperform", q, re.I) else "units"
-            return QuestionPlan(
-                industry=Industry.AUTOMOTIVE,
-                intent="ranking",
-                entity="region",
-                metric=metric,
-                filters=filters,
-                limit=limit,
-                glossary_hits=hits,
-            )
+    if (
+        region.search(q)
+        and not (vehicle.search(q) or _SELLING.search(q) or filters)
+        and (_TOP.search(q) or re.search(r"\bperform", q, re.I))
+    ):
+        hits.append("Region")
+        if metric == "unknown":
+            metric = "revenue" if re.search(r"\bperform", q, re.I) else "units"
+        return QuestionPlan(
+            industry=industry,
+            intent="ranking",
+            entity="region",
+            metric=metric,
+            filters=filters,
+            limit=limit,
+            glossary_hits=hits,
+        )
 
-    # Vehicle / top selling — require body-style clarity when bare "top selling car".
-    if (_VEHICLE.search(q) or _SELLING.search(q) or filters) and _TOP.search(q):
+    # Vehicle / top selling.
+    if (vehicle.search(q) or _SELLING.search(q) or filters) and _TOP.search(q):
         hits.append("Vehicle")
         if metric == "unknown":
             metric = "units"
-        # Ambiguous only when bare "top selling car" with no metric/region/body cue.
-        bare = bool(
-            re.search(
-                r"(top|best)\s+selling\s+(car|cars|vehicle|vehicles|model|models)\b",
-                q,
-                re.I,
-            )
-        )
+        selling = re.search(r"\b(?:top|best)\s+selling\s+(\w+)", q, re.I)
+        bare = bool(selling and vehicle.fullmatch(selling.group(1)))
         explicit_metric = bool(
             _UNITS.search(q)
             or _REVENUE.search(q)
-            or _REGION.search(q)
+            or region.search(q)
             or _YEAR_LITERAL.search(q)
             or parse_period(q)
             or re.search(r"\b(?:in|for|at|within)\s+(?!the\b|a\b)[a-z]", q, re.I)
         )
-        if bare and not filters and not explicit_metric:
-            return QuestionPlan(
-                industry=Industry.AUTOMOTIVE,
-                intent="ambiguous",
-                entity="vehicle",
-                metric="units",
-                filters=[],
-                limit=limit,
-                ambiguity_options=[
-                    "Top selling car by units",
-                    "Top selling car by revenue",
-                    "Top selling sedan by units",
-                    "Top selling SUV by units",
-                ],
-                glossary_hits=hits,
-                notes=["Body style or metric not specified; offering clarifications."],
-            )
         notes_out = list(notes)
-        if _REGION.search(q):
+        if bare and not filters and not explicit_metric:
+            # Defaults policy: "best selling" means units sold; answer and say so.
+            notes_out.append("Ranked by units sold across all models.")
+        if region.search(q):
             notes_out.append("Group by region")
         return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
+            industry=industry,
             intent="ranking",
             entity="vehicle",
             metric=metric,
@@ -1291,9 +1246,9 @@ def _understand_automotive(
             notes=notes_out,
         )
 
-    if filters and (_VEHICLE.search(q) or _SELLING.search(q) or _TOP.search(q)):
+    if filters and (vehicle.search(q) or _SELLING.search(q) or _TOP.search(q)):
         return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
+            industry=industry,
             intent="ranking" if _TOP.search(q) else "aggregation",
             entity="vehicle",
             metric="units" if metric == "unknown" else metric,
@@ -1304,7 +1259,7 @@ def _understand_automotive(
 
     if _TREND.search(q) or re.search(r"\brevenue\b", q, re.I):
         return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
+            industry=industry,
             intent="trend" if _TREND.search(q) else "aggregation",
             entity="metric_only",
             metric="revenue" if re.search(r"\brevenue\b", q, re.I) else metric,
@@ -1316,7 +1271,7 @@ def _understand_automotive(
     if metric != "unknown" or filters:
         resolved = metric if metric != "unknown" else "revenue"
         return QuestionPlan(
-            industry=Industry.AUTOMOTIVE,
+            industry=industry,
             intent="trend" if _TREND.search(q) else "aggregation",
             entity="metric_only",
             metric=resolved,
@@ -1332,7 +1287,7 @@ def _understand_automotive(
         )
 
     return QuestionPlan(
-        industry=Industry.AUTOMOTIVE,
+        industry=industry,
         intent="unknown",
         entity="unknown",
         metric=metric,

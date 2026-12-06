@@ -23,6 +23,7 @@ from app.api.deps import (
     get_app_session,
     get_app_settings,
     get_optional_scoped_analytics,
+    get_scoped_analytics,
     get_semantic_service,
 )
 from app.core.config import Industry, Settings
@@ -33,6 +34,7 @@ from app.models.user import User
 from app.schemas.common import ApiModel
 from app.semantic.service import SemanticService
 from app.services.chat.profiler import PROFILER
+from app.services.chat.quality import quality_report
 from app.services.chat.query_cache import QUERY_CACHE
 from app.services.chat.responses import (
     check_access,
@@ -144,6 +146,8 @@ class SaveQuestionRequest(ApiModel):
 
 
 OptionalAnalyticsConnection = Annotated[AsyncConnection | None, Depends(get_optional_scoped_analytics)]
+# Cancel, history, saved questions and cost: these need the scoped analytics connection.
+AnalyticsConnection = Annotated[AsyncConnection, Depends(get_scoped_analytics)]
 
 
 @router.post("/chat/ask")
@@ -184,8 +188,8 @@ async def chat_ask(
                 f"event: error\ndata: "
                 f'{{"code":"{exc.code}","message":{json_quote(exc.message)}}}\n\n'
             )
-            frames.append(payload)
-            yield payload.encode("utf-8")
+            frames.extend([payload, 'event: done\ndata: {"failed":true}\n\n'])
+            yield (payload + frames[-1]).encode("utf-8")
         except Exception:
             logger.exception("chat_ask failed unexpectedly")
             for frame in recovery_frames(industry):
@@ -581,6 +585,18 @@ async def chat_profiler(
             "and error rates to a durable metrics backend."
         ),
     }
+
+
+@router.get("/chat/quality")
+async def chat_quality(
+    user: RequireAdmin,
+    industry: ActiveIndustry,
+    session: Annotated[AsyncSession, Depends(get_app_session)],
+    days: int = 7,
+) -> dict[str, Any]:
+    """Learning loop: how real questions were handled and rated, plus what to review."""
+    del user
+    return await quality_report(session, industry, days=max(1, min(days, 90)))
 
 
 @router.get("/llm/controls")

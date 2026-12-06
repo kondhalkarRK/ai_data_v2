@@ -147,8 +147,12 @@ def build_insights(
     rows: list[dict[str, Any]],
     path: str,
     evidence: list[str] | None = None,
+    complete: bool = True,
+    lowest_first: bool = False,
 ) -> dict[str, Any]:
     """Executive and analyst narration from the real result shape — no invented KPIs.
+
+    ``complete`` is False for Top-N or cut-off results; shares of the total are then omitted.
 
     ``narrative`` is only used when the result has nothing numeric to narrate (documents,
     empty results); processing notes never prefix the business story.
@@ -167,7 +171,7 @@ def build_insights(
         payload: dict[str, Any] = {"executive": executive[:520], "analyst": analyst[:900]}
         return merge_hybrid_evidence(payload, evidence or [])
 
-    story = narrate(columns, rows)
+    story = narrate(columns, rows, complete=complete, lowest_first=lowest_first)
     if story is not None:
         payload = {
             "executive": story.executive_text()[:700],
@@ -175,7 +179,7 @@ def build_insights(
             "narration": story.to_dict(),
         }
     else:
-        leaders = _business_story(columns, rows)
+        leaders = _business_story(columns, rows, complete=complete)
         executive = leaders or narrative.strip() or "The result is ready in the table below."
         payload = {"executive": executive[:520], "analyst": executive[:900]}
     return merge_hybrid_evidence(payload, evidence or [])
@@ -219,7 +223,9 @@ def merge_hybrid_evidence(
     return merged
 
 
-def _business_story(columns: list[str], rows: list[dict[str, Any]]) -> str:
+def _business_story(
+    columns: list[str], rows: list[dict[str, Any]], *, complete: bool = True
+) -> str:
     """Plain-language highlights: leaders, share, and simple comparisons."""
     if not columns or not rows:
         return ""
@@ -254,7 +260,7 @@ def _business_story(columns: list[str], rows: list[dict[str, Any]]) -> str:
     if not scored:
         return ""
     scored.sort(key=lambda item: item[1], reverse=True)
-    total = sum(v for _, v in scored) or 0.0
+    total = (sum(v for _, v in scored) or 0.0) if complete else 0.0
     top_name, top_value = scored[0]
     parts = [
         f"{top_name} led with {_fmt(top_value)} {_friendly(value_key)}"
@@ -348,6 +354,42 @@ def sql_diff_lines(prior: str | None, current: str | None) -> list[dict[str, str
         else:
             lines.append({"op": "ctx", "text": line[1:] if line.startswith(" ") else line})
     return lines[:80] or None
+
+
+_TIME_DIMENSIONS = frozenset({"day", "week", "month", "quarter", "year"})
+
+
+def plan_followups(plan: Any, industry: Industry) -> list[str] | None:
+    """Follow-up chips built from the answered plan and the pack's `followup_splits`.
+
+    Worded as follow-ups ("Break this down by brand") so the conversation keeps the
+    answer's measure, filters and period. None when the pack declares no splits.
+    """
+    from app.services.chat.chat_vocabulary import load_chat_vocabulary
+
+    vocab = load_chat_vocabulary(industry)
+    if not vocab.followup_splits or plan is None:
+        return None
+    shown = set(getattr(plan, "dimensions", None) or [])
+    leaf_to_dim = vocab.filter_dimensions or {}
+    pinned = {
+        leaf_to_dim.get(f.column.rsplit(".", 1)[-1], f.column.rsplit(".", 1)[-1])
+        for f in getattr(plan, "filters", None) or []
+        if f.operator == "="  # one value: splitting by it would show a single row
+    }
+    splits = [
+        f"Break this down by {word}"
+        for dim, word in vocab.followup_splits
+        if dim not in shown and dim not in pinned
+    ]
+    if not shown & _TIME_DIMENSIONS:
+        time_chip = "Break this down by month"
+    elif getattr(plan, "analysis", "") != "period_growth":
+        time_chip = "Compare with previous year"
+    else:
+        time_chip = ""
+    chips = [*splits[:1], time_chip, *splits[1:2]]
+    return [chip for chip in chips if chip][:3]
 
 
 def semantic_followups(

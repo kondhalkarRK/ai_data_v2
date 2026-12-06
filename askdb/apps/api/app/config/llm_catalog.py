@@ -95,6 +95,22 @@ CG_ENDPOINTS: list[dict[str, Any]] = [
 
 # Models served outside the Capgemini Studio gateway (direct provider endpoints).
 PROVIDER_ENDPOINTS: list[dict[str, Any]] = [
+    # Gemini 2.5 is closed to new AI Studio keys. Prices for 3.5 are not filled in yet
+    # (0 = not costed); copy them from Google's pricing page before relying on cost reports.
+    {
+        "id": "gemini-3.5-flash-lite",
+        "family": "gemini",
+        "tier": "small",
+        "label": "Gemini 3.5 Flash-Lite",
+        "usd_per_1m": 0.0,
+    },
+    {
+        "id": "gemini-3.5-flash",
+        "family": "gemini",
+        "tier": "medium",
+        "label": "Gemini 3.5 Flash",
+        "usd_per_1m": 0.0,
+    },
     {
         "id": "gemini-2.5-flash",
         "family": "gemini",

@@ -210,6 +210,43 @@ export function useUsageOverview(days: number) {
   });
 }
 
+export interface ChatQualityItem {
+  responseId: string;
+  askedAt: string | null;
+  question: string;
+  readAs: string | null;
+  reason: string | null;
+  note: string | null;
+  outcome: string;
+  engine: string | null;
+  plan: Record<string, unknown> | null;
+  sql: string | null;
+  verifiedEntry: string;
+}
+
+export interface ChatQuality {
+  days: number;
+  questions: number;
+  outcomes: Record<string, number>;
+  rates: Record<"answeredPct" | "governedPct" | "aiSqlPct" | "clarifiedPct" | "failedPct" | "approvalPct", number | null>;
+  engines: Record<string, number>;
+  verifiedUsed: number;
+  ratings: { up: number; down: number; downReasons: Record<string, number> };
+  latencyMs: { p50: number | null; p95: number | null };
+  review: ChatQualityItem[];
+  repeatedClarifications: Array<{ question: string; times: number; verifiedEntry: string }>;
+  truncated: boolean;
+}
+
+/** Learning loop: how real chat questions were handled and rated (active industry). */
+export function useChatQuality(days: number) {
+  const industry = useActiveIndustry();
+  return useQuery({
+    queryKey: [...ADMIN, "chat-quality", industry, days],
+    queryFn: () => apiClient.get<ChatQuality>(`/api/v1/chat/quality?days=${days}`, { industry }),
+  });
+}
+
 export function useResetLlmUsage() {
   const queryClient = useQueryClient();
   return useMutation({

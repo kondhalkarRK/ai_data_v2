@@ -8,16 +8,22 @@ from app.core.config import Industry
 from app.core.constants import FOLLOWUP_TRIGGER_TOKENS, MAX_FOLLOWUP_QUESTION_WORDS
 
 _VAGUE = {"show me", "report", "dashboard", "metrics", "data", "insights", "analysis"}
+# Single words that still have one sensible reading (see the defaults policy).
+_HAS_DEFAULT = frozenset(
+    {"sales", "performance", "revenue", "units", "orders", "forecast", "target", "targets"}
+)
 _SURPRISE = re.compile(
     r"\b(surprise\s+me|random\s+(?:insight|fact)|something\s+interesting|"
     r"interesting\s+(?:insight|fact))\b",
     re.IGNORECASE,
 )
+# Only explicit hypotheticals are scenarios. Growth words alone ("which models increased
+# in 2025") describe history and must be answered as normal data questions.
 _WHATIF = re.compile(
-    r"\b(what[\s-]*if|scenario|increase(?:d|s)?|decrease(?:d|s)?|raise|lower|"
-    r"grow|reduce|up\s+by|down\s+by)\b",
+    r"\b(what[\s-]*if|scenario|suppose|supposing|assuming|hypothetically)\b",
     re.IGNORECASE,
 )
+_YEAR_NUMBER = re.compile(r"^(?:19|20)\d{2}$")
 _UNSAFE_OR_UNRELATED = re.compile(
     r"\b(weather|forecast temperature|football|soccer|cricket|basketball|"
     r"election|politics|president|prime minister|crypto(?:currency)?|bitcoin|"
@@ -55,15 +61,25 @@ def is_followup(question: str) -> bool:
     )
 
 
-def needs_clarification(question: str) -> str | None:
+def needs_clarification(question: str, industry: Industry | None = None) -> str | None:
     """Return a clarification prompt for requests without a usable entity."""
     q = _normalized(question)
+    if q in _HAS_DEFAULT or (industry is not None and _pack_default(industry, q)):
+        return None  # one word, but a domain default answers it (defaults policy)
     if not q or q in _VAGUE or len(re.findall(r"\w+", q)) < 2:
         return (
-            "What business metric or entity should I analyze "
-            "(for example, claims, premium, revenue, models, or dealers)?"
+            "What should I analyze? Name a measure, and optionally a breakdown "
+            "(for example, by month or by region)."
         )
     return None
+
+
+def _pack_default(industry: Industry, normalized: str) -> bool:
+    """The pack's chat_vocabulary.yaml `default_readings` answers this bare ask."""
+    from app.services.chat.chat_vocabulary import load_chat_vocabulary
+
+    ask = normalized.strip(" ?.!")
+    return any(r.matches(ask) for r in load_chat_vocabulary(industry).default_readings)
 
 
 def is_out_of_bounds(question: str, industry: Industry) -> bool:
@@ -85,7 +101,14 @@ def parse_whatif(question: str) -> dict[str, object] | None:
     if not is_whatif(question):
         return None
     q = _normalized(question)
-    amount = re.search(r"(?P<value>\d+(?:\.\d+)?)\s*(?P<percent>%|percent)?", q)
+    amount = next(
+        (
+            match
+            for match in re.finditer(r"(?P<value>\d+(?:\.\d+)?)\s*(?P<percent>%|percent)?", q)
+            if match.group("percent") or not _YEAR_NUMBER.match(match.group("value"))
+        ),
+        None,
+    )
     if amount is None:
         return None
     direction = (
@@ -112,6 +135,11 @@ def parse_whatif(question: str) -> dict[str, object] | None:
 
 def suggested_followups(industry: Industry, path: str) -> list[str]:
     """Return three concise, governed follow-up chips."""
+    from app.services.chat.chat_vocabulary import load_chat_vocabulary
+
+    pack_starters = list(load_chat_vocabulary(industry).messages.suggestions[:3])
+    if pack_starters:
+        return pack_starters  # questions that stand alone; no previous answer is assumed
     if industry is Industry.INSURANCE:
         choices = [
             "Break this down by region",

@@ -533,6 +533,7 @@ _RELATIVE_PRESETS = {
     "this_quarter": "this_quarter",
     "ytd": "ytd",
     "fytd": "fytd",
+    "last_year": "last_year",
 }
 
 
@@ -688,7 +689,8 @@ def build_chart(
         overlays = [c for c in query.overlay_columns if c in columns]
         series = (
             overlays
-            if query.analysis in {"actual_vs_target", "growth_contribution"} and overlays
+            if query.analysis in {"actual_vs_target", "actual_vs_forecast", "growth_contribution"}
+            and overlays
             else [value]
         )
         y = value if value in columns else series[0]

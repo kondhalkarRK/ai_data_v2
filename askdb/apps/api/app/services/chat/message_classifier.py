@@ -10,12 +10,13 @@ from enum import StrEnum
 
 from app.core.config import Industry
 from app.services.chat.intents import is_out_of_bounds
-from app.services.chat.query_router import DOCUMENT_CUES
+from app.services.chat.query_router import has_document_cue
 
 logger = logging.getLogger(__name__)
 
+# "forecast" alone is a business word (sales forecast); only a weather forecast is external.
 _LIVE_EXTERNAL = re.compile(
-    r"\b(weather|forecast|temperature|cricket|football|soccer|basketball|"
+    r"\b(weather|weather\s+forecast|temperature|cricket|football|soccer|basketball|"
     r"election|bitcoin|ethereum|crypto(?:currency)?|stock\s+price|"
     r"match\s+yesterday|won the\s+\w+\s+match)\b",
     re.I,
@@ -66,6 +67,9 @@ _APP_HELP = re.compile(
     rf"|\bdifference\s+between\b.+{_APP_REFERENCE}"
     rf"|\bhow\s+is\s+.+\bcalculated\b.*{_APP_REFERENCE}"
     r"|^what(?:'s|\s+is)\s+an?\s+(?:kpi|metric|measure|dimension)\s*\??$"
+    # "Who are you / what can you do": say what the assistant is and what it can answer.
+    r"|^\s*(?:who|what)\s+are\s+you\b|^\s*what\s+(?:can|do)\s+you\s+do\b"
+    r"|^\s*what\s+can\s+i\s+ask\b|^\s*how\s+can\s+you\s+help\b|^\s*help\s*[?!.]*$"
     r")",
     re.I,
 )
@@ -171,7 +175,7 @@ def _rule_classify(
         return MessageClassification(MessageRoute.GENERAL_KNOWLEDGE, "off_topic_programming")
     if _APP_HELP.search(q):
         return MessageClassification(MessageRoute.APP_HELP, "app_help_phrasing")
-    if any(cue in ql for cue in DOCUMENT_CUES):
+    if has_document_cue(ql):
         return MessageClassification(MessageRoute.DOCUMENT_QUERY, "document_phrasing")
     if (
         data_vocabulary is not None

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from app.core.config import Industry
+from app.services.chat.chat_vocabulary import load_chat_vocabulary
 from app.services.chat.clarification import plan_suggestions, scope_label
 from app.services.chat.question_understanding import QuestionPlan
 
@@ -222,10 +223,9 @@ def interpretation_options(
     """Concrete readings of an unclear question, each answerable by the semantic layer."""
     if plan is not None and not scope_label(plan) and plan.metric in _METRIC_WORD:
         metric = _METRIC_WORD[plan.metric]
-        if industry is Industry.AUTOMOTIVE:
-            subjects = ("brand", "model", "dealer", "salesperson")
-        else:
-            subjects = ("product", "agent", "region", "channel")
+        subjects = load_chat_vocabulary(industry).ranking_subjects or (
+            "product", "agent", "region", "channel"
+        )
         if plan.intent == "ranking" or _WHO.search(question):
             options = [f"Top {subject} by {metric}" for subject in subjects]
         else:

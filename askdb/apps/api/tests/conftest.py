@@ -24,7 +24,8 @@ os.environ.setdefault("COOKIE_DOMAIN", "")
 # Process env beats a developer's local .env, which may enable the bypass or pin hosts.
 os.environ.setdefault("AUTH_BYPASS", "false")
 os.environ.setdefault("TRUSTED_HOSTS", "testserver,localhost")
-
+# A local .env may switch the weekly quota off for manual testing; tests always enforce it.
+os.environ.setdefault("LLM_QUOTA_ENABLED", "true")
 from app.api.deps import get_app_session, get_registry
 from app.auth.rate_limit import FixedWindowRateLimiter
 from app.core.config import Settings, get_settings

@@ -95,6 +95,7 @@ AUTOMOTIVE_DOMAINS: tuple[ValueDomain, ...] = (
     ValueDomain("Region", "automotive.dim_region", "region_name", "Region", 100),
     ValueDomain("State", "automotive.dim_region", "state_code", "State", 100),
     ValueDomain("Dealer Grade", "automotive.dim_dealer", "dealer_grade", "Dealer grade", 10),
+    ValueDomain("Dealer", "automotive.dim_dealer", "dealer_name", "Dealer", 500),
 )
 
 INSURANCE_DOMAINS: tuple[ValueDomain, ...] = (

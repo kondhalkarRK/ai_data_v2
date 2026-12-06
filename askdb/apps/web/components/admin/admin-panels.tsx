@@ -28,6 +28,7 @@ import {
   type LlmPricingAssumptions,
   useAdminAction,
   useAudit,
+  useChatQuality,
   useDqRules,
   useGovernance,
   useLlmSettings,
@@ -652,6 +653,127 @@ function ResetLlmUsageCard({ users }: { users: Array<{ userId: string; user: str
         />
       </CardContent>
     </Card>
+  );
+}
+
+// --- Chat quality (learning loop) -------------------------------------------------
+
+function pct(value: number | null): string {
+  return value == null ? "—" : `${value}%`;
+}
+
+export function ChatQualityPanel() {
+  const [days, setDays] = React.useState(7);
+  const report = useChatQuality(days);
+  const [copied, setCopied] = React.useState<string | null>(null);
+
+  if (report.isPending) return <LoadingState title="Loading chat quality" />;
+  if (report.isError || !report.data) return <Failed error={report.error} />;
+  const data = report.data;
+  const copy = async (key: string, text: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopied(key);
+    window.setTimeout(() => setCopied(null), 1500);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-2xl text-sm text-muted-foreground">
+          How real chat questions were handled and rated. To correct a misread question, copy its
+          entry into the pack&apos;s <code>verified_questions.yaml</code> and fill in how it should be
+          read; the chat uses it on the next ask.
+        </p>
+        <DaysPicker days={days} onChange={setDays} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Kpi label="Questions" value={data.questions.toLocaleString()} hint={`Last ${data.days} days`} />
+        <Kpi label="Answered" value={pct(data.rates.answeredPct)} hint={`AI-written SQL ${pct(data.rates.aiSqlPct)} of data questions`} />
+        <Kpi label="Asked back / failed" value={`${pct(data.rates.clarifiedPct)} / ${pct(data.rates.failedPct)}`} hint="Of data questions" />
+        <Kpi label="Thumbs up" value={pct(data.rates.approvalPct)} hint={`${data.ratings.up} up · ${data.ratings.down} down`} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Kpi label="Answer time p50 / p95" value={`${ms(data.latencyMs.p50)} / ${ms(data.latencyMs.p95)}`} />
+        <Kpi
+          label="Engine"
+          value={Object.entries(data.engines).map(([name, count]) => `${name} ${count}`).join(" · ") || "—"}
+          hint="Answers by the v2 pack compiler vs v1 templates"
+        />
+        <Kpi label="Verified readings used" value={data.verifiedUsed.toLocaleString()} />
+      </div>
+
+      <Card>
+        <CardContent className="space-y-3 pt-5">
+          <CardTitle className="text-sm">Thumbs-down answers to review</CardTitle>
+          {Object.keys(data.ratings.downReasons).length ? (
+            <CardDescription>
+              {Object.entries(data.ratings.downReasons).map(([reason, count]) => `${reason} ${count}`).join(" · ")}
+            </CardDescription>
+          ) : null}
+          {data.review.length ? (
+            <ul className="divide-y divide-border/50">
+              {data.review.map((item) => (
+                <li key={item.responseId} className="space-y-1.5 py-3 text-sm">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="font-medium">{item.question}</span>
+                    <span className="text-xs text-muted-foreground">
+                      {item.askedAt ? when(item.askedAt) : ""} · {item.outcome}
+                      {item.engine ? ` · ${item.engine}` : ""}
+                    </span>
+                  </div>
+                  {item.readAs ? <p className="text-xs text-muted-foreground">Read as: {item.readAs}</p> : null}
+                  <p className="text-xs">
+                    <StatusPill tone="warn" label={item.reason ?? "no reason"} />
+                    {item.note ? <span className="ml-2 text-muted-foreground">“{item.note}”</span> : null}
+                  </p>
+                  {item.sql ? (
+                    <details className="text-xs">
+                      <summary className="cursor-pointer text-muted-foreground">SQL and plan</summary>
+                      <pre className="mt-1 overflow-x-auto whitespace-pre-wrap rounded bg-muted/40 p-2">{item.sql}</pre>
+                      {item.plan ? (
+                        <pre className="mt-1 overflow-x-auto whitespace-pre-wrap rounded bg-muted/40 p-2">
+                          {JSON.stringify(item.plan, null, 2)}
+                        </pre>
+                      ) : null}
+                    </details>
+                  ) : null}
+                  <Button size="sm" variant="secondary" onClick={() => void copy(item.responseId, item.verifiedEntry)}>
+                    {copied === item.responseId ? "Copied" : "Copy verified entry"}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">No thumbs-down answers in this window.</p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardContent className="space-y-3 pt-5">
+          <CardTitle className="text-sm">Questions that keep needing clarification</CardTitle>
+          {data.repeatedClarifications.length ? (
+            <ul className="divide-y divide-border/50">
+              {data.repeatedClarifications.map((item) => (
+                <li key={item.question} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                  <span>
+                    {item.question} <span className="text-muted-foreground">· {item.times} times</span>
+                  </span>
+                  <Button size="sm" variant="secondary" onClick={() => void copy(item.question, item.verifiedEntry)}>
+                    {copied === item.question ? "Copied" : "Copy verified entry"}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">No question was asked back more than once.</p>
+          )}
+        </CardContent>
+      </Card>
+      {data.truncated ? (
+        <p className="text-xs text-muted-foreground">Only the most recent 5,000 questions are counted.</p>
+      ) : null}
+    </div>
   );
 }
 

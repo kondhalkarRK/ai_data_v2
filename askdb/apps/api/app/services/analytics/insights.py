@@ -49,6 +49,7 @@ def build_narration(ctx: InsightContext) -> Narration | None:
         "yoy_growth": _growth,
         "growth_contribution": _growth_contribution,
         "actual_vs_target": _actual_vs_target,
+        "actual_vs_forecast": _actual_vs_forecast,
         "top_n_per_group": _per_group,
         "above_average": _above_average,
     }.get(q.analysis)
@@ -529,6 +530,67 @@ def _actual_vs_target(ctx: InsightContext) -> Narration | None:
     if achievement < 95 and "make" in ctx.columns and highlights:
         focus = "Focus on the brands furthest behind target; they hold the largest recoverable gap."
     return Narration(summary=summary, highlights=highlights, focus=focus)
+
+
+def _actual_vs_forecast(ctx: InsightContext) -> Narration | None:
+    """Compare only rows that have both an actual and a forecast; report the rest as ahead."""
+    q = ctx.query
+    f = _Fmt(q.metric_format)
+    paired = [
+        (a, fc)
+        for r in ctx.rows
+        if (a := _num(r.get("actual"))) is not None and (fc := _num(r.get("forecast"))) is not None
+    ]
+    future = [r for r in ctx.rows if _num(r.get("actual")) is None and _num(r.get("forecast"))]
+    actual = sum(a for a, _ in paired)
+    forecast = sum(fc for _, fc in paired)
+    if forecast <= 0:
+        if future:
+            total = sum(_num(r.get("forecast")) or 0.0 for r in future)
+            return Narration(
+                summary=f"No actuals yet for the forecast periods; {f.value(total)} is forecast."
+            )
+        return Narration(summary="No forecast is recorded for the selected period.")
+    achievement = 100.0 * actual / forecast
+    status = "above" if actual >= forecast else "below"
+    summary = (
+        f"{ctx.metric_label} came in at {achievement:.1f}% of forecast "
+        f"({f.value(actual)} vs {f.value(forecast)}), {f.delta(actual - forecast)} {status} forecast."
+    )
+    highlights: list[str] = []
+    if q.time_column and future:
+        upcoming = sum(_num(r.get("forecast")) or 0.0 for r in future)
+        highlights.append(
+            f"{len(future)} later period(s) have a forecast but no actual yet ({f.value(upcoming)})."
+        )
+    cats = q.category_columns
+    if cats and not q.time_column:
+        scored = [
+            (_cat_label(r, cats), 100.0 * a / fc)
+            for r in ctx.rows
+            if (a := _num(r.get("actual"))) is not None
+            and (fc := _num(r.get("forecast"))) is not None
+            and fc > 0
+        ]
+        if scored:
+            scored.sort(key=lambda s: s[1], reverse=True)
+            beat = sum(1 for _, s in scored if s >= 100)
+            highlights.append(f"{beat} of {len(scored)} met or beat forecast.")
+            weakest = "furthest below" if scored[-1][1] < 100 else "lowest"
+            highlights.append(
+                f"Best: {scored[0][0]} at {scored[0][1]:.0f}%; {weakest}: {scored[-1][0]} at {scored[-1][1]:.0f}%."
+            )
+    elif q.time_column:
+        missed = [
+            _period(r.get(q.time_column), q.time_grain)
+            for r in ctx.rows
+            if (a := _num(r.get("forecast_achievement_pct"))) is not None and a < 100
+        ]
+        if missed:
+            highlights.append(
+                f"Below forecast in {len(missed)} of {len(paired)} periods, most recently {missed[-1]}."
+            )
+    return Narration(summary=summary, highlights=highlights)
 
 
 def _above_average(ctx: InsightContext) -> Narration | None:

@@ -128,6 +128,12 @@ async def _one_completion(
     }
     if top_p is not None:
         payload["top_p"] = top_p
+    # Gemini spends max_tokens on hidden thinking by default, which cuts answers off at these
+    # small limits. "low" works on every current Gemini model (3.x rejects or stalls on
+    # "none"/"minimal" for some models); only 2.5 Flash can switch thinking fully off.
+    lowered = model.casefold()
+    if "gemini" in lowered:
+        payload["reasoning_effort"] = "none" if "gemini-2.5-flash" in lowered else "low"
     # Top-K is provider-specific; only send when the selected model advertises support.
     if top_k is not None and _model_supports_top_k(model):
         payload["top_k"] = top_k
@@ -179,10 +185,8 @@ async def _one_completion(
 
 def _model_supports_top_k(model: str) -> bool:
     lowered = model.casefold()
-    # OpenAI chat-completions style models generally do not accept top_k.
-    if "openai" in lowered or "gpt-" in lowered:
-        return False
-    return True
+    # OpenAI chat-completions style endpoints (Gemini's included) do not accept top_k.
+    return not any(token in lowered for token in ("openai", "gpt-", "gemini"))
 
 
 def model_catalog(settings: Settings) -> list[dict[str, object]]:

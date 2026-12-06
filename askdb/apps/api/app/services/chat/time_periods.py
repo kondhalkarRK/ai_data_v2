@@ -51,7 +51,11 @@ _MONTH_RANGE = re.compile(
     re.I,
 )
 _MONTH_YEAR = re.compile(rf"\b{_MONTH}[\s,'-]*{_YEAR}\b", re.I)
+# "revenue in October": a month with no year is its latest occurrence. A preposition is
+# required so "may" and "march" in ordinary sentences are not read as months.
+_MONTH_ALONE = re.compile(rf"\b(?:in|for|during|of)\s+{_MONTH}\b(?![\s,'-]*'?\d)", re.I)
 
+_PAST_HALF_YEAR = re.compile(r"\b(?:last|past|previous)\s+(?:half[\s-]?year|six\s+months)\b", re.I)
 _LAST_N = re.compile(
     r"\b(?:last|past|previous|trailing|recent)\s+(\d{1,3})\s+(day|week|month|quarter|year)s?\b",
     re.I,
@@ -169,7 +173,13 @@ def parse_period(question: str, *, today: date | None = None) -> Period | None:
         month, year = _MONTHS[m.group(1).lower()], _full_year(m.group(2), this_year)
         start = date(year, month, 1)
         return Period(start.strftime("%B %Y"), start, _add_months(start, 1))
+    if m := _MONTH_ALONE.search(q):
+        month, current = _MONTHS[m.group(1).lower()], today or date.today()
+        start = date(current.year if month <= current.month else current.year - 1, month, 1)
+        return Period(start.strftime("%B %Y"), start, _add_months(start, 1))
 
+    if _PAST_HALF_YEAR.search(q):
+        return Period("last 6 months", relative="last_n_months", count=6)
     if m := _LAST_N.search(q):
         count, unit = int(m.group(1)), m.group(2).lower()
         if unit == "week":
@@ -197,7 +207,15 @@ def anchor_sql(table: str, column: str) -> str:
 def period_predicate(period: Period, column: str, anchor: str) -> str:
     """SQL predicate restricting ``column`` to the period."""
     if period.years:
-        return f"EXTRACT(YEAR FROM {column})::int IN ({', '.join(str(y) for y in period.years)})"
+        in_years = f"EXTRACT(YEAR FROM {column})::int IN ({', '.join(str(y) for y in period.years)})"
+        if period.start and period.end:
+            # The same months in each year ("Jan-Mar 2025 vs Jan-Mar 2024").
+            last = _add_months(period.end, -1).month
+            return (
+                f"{in_years} AND EXTRACT(MONTH FROM {column})::int "
+                f"BETWEEN {period.start.month} AND {last}"
+            )
+        return in_years
     if period.start and period.end:
         return f"{column} >= DATE '{period.start.isoformat()}' AND {column} < DATE '{period.end.isoformat()}'"
     n = max(1, period.count)
@@ -213,6 +231,10 @@ def period_predicate(period: Period, column: str, anchor: str) -> str:
         ),
         "this_quarter": f"{column} >= date_trunc('quarter', {anchor})",
         "ytd": f"{column} >= date_trunc('year', {anchor})",
+        "last_year": (
+            f"{column} >= date_trunc('year', {anchor}) - INTERVAL '1 year' "
+            f"AND {column} < date_trunc('year', {anchor})"
+        ),
         "fytd": (
             f"{column} >= date_trunc('year', {anchor} - INTERVAL '{FISCAL_YEAR_START_MONTH - 1} months') "
             f"+ INTERVAL '{FISCAL_YEAR_START_MONTH - 1} months'"

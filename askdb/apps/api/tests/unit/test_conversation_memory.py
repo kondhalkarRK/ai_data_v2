@@ -135,18 +135,38 @@ def test_pending_clarification_abandoned_on_clearly_non_data() -> None:
     assert mem.pending is None
 
 
-def test_pending_not_abandoned_on_ambiguous_long_data_question() -> None:
+def test_whole_new_question_replaces_the_pending_one() -> None:
     mem = empty_memory(user_id=uuid.uuid4(), conversation_id=uuid.uuid4())
     set_pending_clarification(
         mem,
-        original_question="Show sales",
-        clarifies="Which metric?",
-        options=["Revenue", "Units"],
+        original_question="revenue for zorbo",
+        clarifies="zorbo isn't a brand",
+        term="zorbo",
     )
     effective, completed = resolve_incoming_message(mem, "Revenue by region last quarter")
-    assert completed is True
-    assert "Show sales" in effective
+    assert completed is False
+    assert effective == "Revenue by region last quarter"
     assert mem.pending is None
+
+
+def test_answer_takes_the_place_of_the_unknown_name() -> None:
+    mem = empty_memory(user_id=uuid.uuid4(), conversation_id=uuid.uuid4())
+    set_pending_clarification(
+        mem,
+        original_question="sales for Tesla in 2025",
+        clarifies="tesla isn't a brand",
+        options=["Maruti Suzuki", "Tata"],
+        term="tesla",
+    )
+    effective, completed = resolve_incoming_message(mem, "Tata")
+    assert completed is True
+    assert effective == "sales for Tata in 2025"
+
+
+def test_pending_term_survives_storage() -> None:
+    mem = empty_memory(user_id=uuid.uuid4(), conversation_id=uuid.uuid4())
+    set_pending_clarification(mem, original_question="q", clarifies="?", term="zorbo")
+    assert type(mem).from_dict(mem.to_dict()).pending.term == "zorbo"
 
 
 def test_refresh_explicit_cues_only() -> None:

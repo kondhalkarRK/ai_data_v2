@@ -14,7 +14,13 @@ from typing import Any
 
 from app.core.config import Industry
 from app.schemas.analytics import AnalyticsSpec
-from app.services.analytics.catalog import TARGET_METRICS, Catalog, Selection, parse_iso
+from app.services.analytics.catalog import (
+    FORECAST_METRICS,
+    TARGET_METRICS,
+    Catalog,
+    Selection,
+    parse_iso,
+)
 from app.services.chat.question_understanding import ExtractedFilter, QuestionPlan, filter_predicate
 from app.services.chat.semantic_analytics import (
     _ALIASES,
@@ -96,6 +102,28 @@ def date_window(
             "Fiscal year to date",
         ),
         "last_year": (f"({year} - INTERVAL '1 year')", year, "Last year"),
+        # Forecast horizon: whole months after the latest loaded month.
+        "next_3_months": (
+            f"({month} + INTERVAL '1 month')",
+            f"({month} + INTERVAL '4 months')",
+            "Next 3 months",
+        ),
+        "next_6_months": (
+            f"({month} + INTERVAL '1 month')",
+            f"({month} + INTERVAL '7 months')",
+            "Next 6 months",
+        ),
+        "next_12_months": (
+            f"({month} + INTERVAL '1 month')",
+            f"({month} + INTERVAL '13 months')",
+            "Next 12 months",
+        ),
+        "next_quarter": (
+            f"({quarter} + INTERVAL '3 months')",
+            f"({quarter} + INTERVAL '6 months')",
+            "Next quarter",
+        ),
+        "calendar_year": (year, f"({year} + INTERVAL '1 year')", "This calendar year"),
     }
     if preset == "custom":
         start, end = parse_iso(date_from), parse_iso(date_to)
@@ -110,6 +138,14 @@ def date_window(
     if found is None:
         return None
     return DateWindow(*found)
+
+
+def _whole_years(spec: AnalyticsSpec) -> bool:
+    """A custom range of whole calendar years (2025-01-01 to 2025-12-31)."""
+    start, end = parse_iso(spec.date_from), parse_iso(spec.date_to)
+    return bool(
+        start and end and (start.month, start.day) == (1, 1) and (end.month, end.day) == (12, 31)
+    )
 
 
 def compile_builder_query(
@@ -522,22 +558,44 @@ LIMIT {MAX_ROWS}"""
     def _render_growth_contribution(self) -> BuilderQuery:
         dim = self.cat_dims[0]
         column = f"{self.alias}.{self.date_column}"
+        data_end = f"({self.anchor} + INTERVAL '1 day')"
         if self.window is not None and self.window.start and self.window.end:
-            current_start, current_end = self.window.start, self.window.end
-            period_label = f"{self.window.label} vs the equivalent prior period"
+            current_start, window_end = self.window.start, self.window.end
+            label = self.window.label
         else:
             current_start = f"(date_trunc('month', {self.anchor}) - INTERVAL '11 months')"
-            current_end = f"({self.anchor} + INTERVAL '1 day')"
-            period_label = "latest 12 months vs the prior 12 months"
-        span = f"(({current_end})::date - ({current_start})::date)"
-        previous_start = f"(({current_start})::date - {span})"
+            window_end = data_end
+            label = "Latest 12 months"
+        # A range reaching past the loaded data (e.g. all of this year) stops at the latest date,
+        # and the previous period covers the same elapsed span so the two are comparable.
+        current_end = f"LEAST(({window_end})::date, ({data_end})::date)"
+        compare_to = self.spec.compare_to or (
+            "previous_year"
+            if self.sel.date_preset in {"ytd", "fytd", "last_year"}
+            or (self.sel.date_preset == "custom" and _whole_years(self.spec))
+            else "previous_period"
+        )
+        elapsed = f"age({current_end}, ({current_start})::date)"
+        if compare_to == "previous_year":
+            previous_start = f"(({current_start})::date - INTERVAL '1 year')"
+            period_label = f"{label} vs the same period a year earlier"
+        else:
+            # Calendar-aware: Jul-Sep compares with Apr-Jun ("3 mons"), not 92 days back.
+            full = f"age(({window_end})::date, ({current_start})::date)"
+            previous_start = f"(({current_start})::date - {full})"
+            period_label = f"{label} vs the period before"
+        previous_end = f"({previous_start} + {elapsed})"
         saved_window, self.window = self.window, None
         where, joins = self._where()
         self.window = saved_window
         expr = _dimension_expression(dim)
         m_expr = self.metric.expression.format(alias=self.alias)
         bucket = f"CASE WHEN {column} >= {current_start} THEN 'current' ELSE 'previous' END"
-        where = [*where, f"{column} >= {previous_start}", f"{column} < {current_end}"]
+        where = [
+            *where,
+            f"(({column} >= {current_start} AND {column} < {current_end}) OR "
+            f"({column} >= {previous_start} AND {column} < {previous_end}))",
+        ]
         m = self.metric.alias
         sql = f"""WITH bucketed AS (
   SELECT {expr} AS {dim.alias},
@@ -560,7 +618,7 @@ SELECT compared.*,
        100.0 * (current_{m} - previous_{m}) / NULLIF(SUM(current_{m} - previous_{m}) OVER (), 0)
          AS contribution_to_change_pct
 FROM compared
-ORDER BY change_{m} DESC
+ORDER BY change_{m} {"ASC" if self.spec.order_direction == "asc" else "DESC"}
 LIMIT {self.spec.limit}"""
         query = self._query(
             sql, self._title(prefix="Growth contribution:", suffix=f"({period_label})")
@@ -683,6 +741,118 @@ LIMIT {MAX_ROWS}"""
         query.category_columns = ["make"] if "make" in names else []
         query.notes.append(
             "Complete months only, so a month in progress isn't compared with a full-month target."
+        )
+        return query
+
+    def _render_actual_vs_forecast(self) -> BuilderQuery:
+        """Actuals and the monthly forecast, each aggregated on its own before joining.
+
+        Aggregating each fact separately prevents double counting. Actuals stop at the last
+        complete month; forecast months after that show the plan with no actual yet.
+        """
+        if self.industry is not Industry.AUTOMOTIVE:
+            raise BuilderCompileError("Forecasts are only available for automotive data")
+        forecast_column = FORECAST_METRICS[self.metric_def.id]
+        tables = _model_tables(self.pack)
+
+        def physical(name: str) -> str:
+            return str(getattr(tables.get(name), "physical_name", f"automotive.{name}"))
+
+        forecast_physical = physical("fact_forecast_monthly")
+        carline_physical = physical("dim_carline")
+        region_physical = physical("dim_region")
+        complete = f"date_trunc('month', {self.anchor} + INTERVAL '1 day')"
+        columns = {
+            "make": "v.make",
+            "model": "v.model",
+            "car_type": "v.car_type",
+            "engine_type": "v.engine_type",
+            "region": "r.region_name",
+            "state": "r.state_code",
+            "city": "r.city",
+        }
+        names: list[str] = []
+        actual_cols: list[str] = []
+        forecast_cols: list[str] = []
+        for dim in self.sel.dimensions:
+            if dim.id == "year":
+                actual_cols.append("EXTRACT(YEAR FROM f.sales_date)::int AS year")
+                forecast_cols.append("EXTRACT(YEAR FROM fc.sales_month)::int AS year")
+            elif dim.id in {"month", "quarter"}:
+                actual_cols.append(f"date_trunc('{dim.id}', f.sales_date)::date AS {dim.id}")
+                forecast_cols.append(f"date_trunc('{dim.id}', fc.sales_month)::date AS {dim.id}")
+            else:
+                expression = columns.get(dim.id)
+                if expression is None:
+                    raise BuilderCompileError(f"The forecast can't be split by {dim.label}")
+                actual_cols.append(f"{expression} AS {dim.id}")
+                forecast_cols.append(f"{expression} AS {dim.id}")
+            names.append(dim.id)
+
+        actual_where = [f"f.sales_date < {complete}"]
+        forecast_where: list[str] = []
+        if self.window is not None:
+            if self.window.start:
+                actual_where.append(f"f.sales_date >= {self.window.start}")
+                forecast_where.append(f"fc.sales_month >= date_trunc('month', {self.window.start})")
+            if self.window.end:
+                actual_where.append(f"f.sales_date < {self.window.end}")
+                forecast_where.append(f"fc.sales_month < {self.window.end}")
+        for filt in self.plan.filters:
+            table, column = filt.column.rsplit(".", 2)[-2:]
+            alias = {"dim_carline": "v", "dim_region": "r"}.get(table)
+            if alias is None:
+                raise BuilderCompileError("The forecast can only be filtered by vehicle or region")
+            predicate = filter_predicate(f"{alias}.{column}", filt)
+            actual_where.append(predicate)
+            forecast_where.append(predicate)
+
+        actual_metric = (
+            "SUM(f.total_sales)" if self.metric_def.id == "revenue" else "SUM(f.order_qty)"
+        )
+        select_actual = ", ".join([*actual_cols, f"{actual_metric} AS actual"])
+        select_forecast = ", ".join([*forecast_cols, f"SUM(fc.{forecast_column}) AS forecast"])
+        group = f"\n  GROUP BY {', '.join(str(i + 1) for i in range(len(names)))}" if names else ""
+        joined = (
+            f"FULL OUTER JOIN forecast USING ({', '.join(names)})" if names else "CROSS JOIN forecast"
+        )
+        time_name = next((n for n in names if n in {"month", "quarter", "year"}), None)
+        order = time_name or "forecast DESC NULLS LAST"
+        output = ", ".join([*names, ""]) if names else ""
+        sql = f"""WITH actual AS (
+  SELECT {select_actual}
+  FROM {self.physical} f
+  JOIN {carline_physical} v ON v.carline_id = f.carline_id
+  JOIN {region_physical} r ON r.region_id = f.region_id
+  WHERE {" AND ".join(actual_where)}{group}
+), forecast AS (
+  SELECT {select_forecast}
+  FROM {forecast_physical} fc
+  JOIN {carline_physical} v ON v.carline_id = fc.carline_id
+  JOIN {region_physical} r ON r.region_id = fc.region_id
+  {"WHERE " + " AND ".join(forecast_where) if forecast_where else ""}{group}
+)
+SELECT {output}actual.actual AS actual,
+       forecast.forecast AS forecast,
+       actual.actual - forecast.forecast AS variance,
+       100.0 * actual.actual / NULLIF(forecast.forecast, 0) AS forecast_achievement_pct
+FROM actual
+{joined}
+ORDER BY {order}
+LIMIT {MAX_ROWS}"""
+        metric_label = self.catalog.metric_label(self.metric_def)
+        by = " and ".join(d.label for d in self.sel.dimensions)
+        query = self._query(
+            sql, f"{metric_label}: actual vs forecast" + (f" by {by}" if by else "")
+        )
+        query.metric_column = "actual"
+        query.value_column = "forecast_achievement_pct"
+        query.overlay_columns = ["actual", "forecast"]
+        query.time_column = time_name
+        query.time_grain = time_name
+        query.category_columns = [n for n in names if n != time_name]
+        query.notes.append(
+            "Actuals cover complete months only; later forecast months show the plan without an actual."
         )
         return query
 

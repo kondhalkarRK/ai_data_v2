@@ -6,7 +6,7 @@ import pytest
 
 from app.core.config import Industry
 from app.services.chat.failures import propose_sql_repair
-from app.services.chat.question_understanding import understand_question
+from app.services.chat.question_understanding import ExtractedFilter, understand_question
 from app.services.chat.semantic_context import validate_sql_against_plan
 from app.services.chat.templates import resolve_template
 
@@ -44,7 +44,6 @@ _AUTOMOTIVE_SCHEMA = {
         ("Best performing region", ("dim_region", "total_sales")),
         ("Show SUV sales by region", ("car_type = 'suv'", "region_name", "total_sales")),
         ("Compare SUV sales across regions", ("car_type = 'suv'", "region_name", "total_sales")),
-        ("Show sales in Mumbai", ("city = 'mumbai'", "total_sales")),
         (
             "Compare last 3 months sales for last 3 years",
             ("interval '3 years'", "generate_series(1, 3)", "total_sales"),
@@ -63,13 +62,25 @@ def test_business_questions_compile(question: str, sql_bits: tuple[str, ...]) ->
     assert ok, reason
 
 
-def test_bare_sales_asks_for_a_metric() -> None:
+def test_city_named_in_the_question_filters_by_city() -> None:
+    # Cities come from the live value list (no city names in code); this is what it yields.
+    mumbai = ExtractedFilter(
+        column="automotive.dim_region.city", operator="=", value="Mumbai", label="City = Mumbai"
+    )
+    question = "Show sales in Mumbai"
+    plan = understand_question(Industry.AUTOMOTIVE, question, value_filters=[mumbai])
+    hit = resolve_template(Industry.AUTOMOTIVE, question, plan=plan)
+    assert hit is not None
+    sql = hit.sql.lower()
+    assert "city = 'mumbai'" in sql and "total_sales" in sql
+
+
+def test_bare_sales_answers_with_the_monthly_revenue_default() -> None:
     plan = understand_question(Industry.AUTOMOTIVE, "Show me sales")
-    assert plan.is_ambiguous
-    labels = " ".join(plan.ambiguity_options).lower()
-    assert "revenue" in labels
-    assert "orders" in labels
-    assert resolve_template(Industry.AUTOMOTIVE, "Show me sales", plan=plan) is None
+    assert not plan.is_ambiguous
+    assert plan.metric == "revenue" and plan.dimensions == ["month"]
+    hit = resolve_template(Industry.AUTOMOTIVE, "Show me sales", plan=plan)
+    assert hit is not None and "fact_sales" in hit.sql.lower()
 
 
 def test_clarification_choices_compile() -> None:
@@ -79,13 +90,12 @@ def test_clarification_choices_compile() -> None:
         assert "fact_sales" in hit.sql.lower()
 
 
-def test_show_sales_options_are_all_answerable() -> None:
+def test_show_sales_and_its_switches_are_answerable() -> None:
     from tests.benchmark.run_benchmark import ask
 
-    options = understand_question(Industry.AUTOMOTIVE, "Show sales").ambiguity_options
-    assert len(options) == 5
-    for option in options:
-        assert ask(Industry.AUTOMOTIVE, option).outcome == "sql", option
+    # The default and the alternatives its note points to all compile to SQL.
+    for question in ("Show sales", "Total Units Sold", "Total Orders", "Revenue by region"):
+        assert ask(Industry.AUTOMOTIVE, question).outcome == "sql", question
 
 
 def test_sql_repair_rewrites_unknown_order_date() -> None:

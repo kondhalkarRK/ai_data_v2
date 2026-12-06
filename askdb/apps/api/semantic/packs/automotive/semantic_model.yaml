@@ -89,6 +89,20 @@ tables:
       target_units: {display_name: Target Units, type: integer, role: measure}
       target_revenue: {display_name: Target Revenue, type: decimal, role: measure}
 
+  fact_forecast_monthly:
+    type: fact
+    physical_name: automotive.fact_forecast_monthly
+    display_name: Monthly Sales Forecast
+    description: Planned units and revenue per vehicle car line and sales territory.
+    grain: One row per month per car line per region
+    primary_key: sales_month
+    columns:
+      sales_month: {display_name: Forecast Month, type: date, role: date}
+      carline_id: {display_name: Car Line ID, type: integer, role: foreign_key, references: dim_carline.carline_id}
+      region_id: {display_name: Region ID, type: integer, role: foreign_key, references: dim_region.region_id}
+      forecast_units: {display_name: Forecast Units, type: decimal, role: measure}
+      forecast_revenue: {display_name: Forecast Revenue, type: decimal, role: measure}
+
   dim_dealer:
     type: dimension
     physical_name: automotive.dim_dealer
@@ -111,6 +125,8 @@ relationships:
   - {name: sales_to_region, display_name: Sales to Region, from_table: fact_sales, from_column: region_id, to_table: dim_region, to_column: region_id, type: many_to_one}
   - {name: sales_to_dealer, display_name: Sales to Dealer, from_table: fact_sales, from_column: dealer_id, to_table: dim_dealer, to_column: dealer_id, type: many_to_one}
   - {name: dealer_to_region, display_name: Dealer to Region, from_table: dim_dealer, from_column: region_id, to_table: dim_region, to_column: region_id, type: many_to_one}
+  - {name: forecast_to_carline, display_name: Forecast to Vehicle, from_table: fact_forecast_monthly, from_column: carline_id, to_table: dim_carline, to_column: carline_id, type: many_to_one}
+  - {name: forecast_to_region, display_name: Forecast to Region, from_table: fact_forecast_monthly, from_column: region_id, to_table: dim_region, to_column: region_id, type: many_to_one}
 
 measures:
   revenue:
@@ -127,6 +143,10 @@ measures:
     {display_name: Target Units, expression: "SUM(target_units)", source_table: dim_targets, source_column: target_units, aggregation: sum, format: integer}
   target_revenue:
     {display_name: Target Revenue, expression: "SUM(target_revenue)", source_table: dim_targets, source_column: target_revenue, aggregation: sum, format: currency}
+  forecast_units:
+    {display_name: Forecast Units, description: Planned units for the month, expression: "SUM(forecast_units)", source_table: fact_forecast_monthly, source_column: forecast_units, aggregation: sum, format: integer, synonyms: [forecast volume, planned units, projected units]}
+  forecast_revenue:
+    {display_name: Forecast Revenue, description: Planned revenue for the month, expression: "SUM(forecast_revenue)", source_table: fact_forecast_monthly, source_column: forecast_revenue, aggregation: sum, format: currency, synonyms: [forecast sales value, planned revenue, projected revenue]}
 
 dimensions:
   Date: {display_name: Date, source_table: fact_sales, source_column: sales_date, type: date, synonyms: [time, month, year, quarter]}
@@ -511,6 +531,8 @@ value_domains:
       UP: [Uttar Pradesh]
       WB: [West Bengal, Bengal]
   dealer_grade: {table: dim_dealer, column: dealer_grade, label: Dealer Grade, max_values: 10}
+  # Dealer outlets (433): lets a follow-up filter to the dealers an answer showed.
+  dealer: {table: dim_dealer, column: dealer_name, label: Dealer, max_values: 500}
 
 business_entities:
   - {name: Sales Transaction, table: fact_sales, description: A single vehicle sale event}
@@ -519,6 +541,7 @@ business_entities:
   - {name: Colour Variant, table: dim_color, description: A paint option for a vehicle}
   - {name: Region, table: dim_region, description: A geographic sales territory}
   - {name: Sales Target, table: dim_targets, description: Monthly unit and revenue plan by make}
+  - {name: Sales Forecast, table: fact_forecast_monthly, description: Monthly unit and revenue forecast by car line and region}
   - {name: Dealer, table: dim_dealer, description: An authorized dealer outlet (not a salesperson)}
 
 domain_rules:

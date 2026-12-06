@@ -1,0 +1,545 @@
+# Golden AI Chat questions for the automotive dataset, graded on executed results.
+# Run against a live API + database with: python scripts/chat_golden_eval.py
+#
+# Each case:
+#   question: what the user types
+#   truth:    reference SQL (read-only). The last numeric column is the value to find;
+#             every other column is a key. Relative dates count back from the latest
+#             loaded sales date, exactly like the chat ("anchor").
+#   ordered:  the first truth row must also be the answer's first row (rankings)
+#   no_sql:   a conversational message: must be answered without running SQL
+#   after:    run right after the named case, in the same conversation (follow-ups)
+#
+# Defaults policy (docs/md files/NLQ_CHAT_ENGINE_FOUNDATION_PLAN.md §5.4): no period = all
+# history; trend with no period = last 24 months by month; "this year" = calendar year to date.
+
+cases:
+  # --- totals -----------------------------------------------------------------
+  - id: total_revenue
+    group: aggregate
+    question: what is total revenue
+    truth: SELECT SUM(total_sales) FROM automotive.fact_sales
+
+  - id: total_units
+    group: aggregate
+    question: total units sold
+    truth: SELECT SUM(order_qty) FROM automotive.fact_sales
+
+  - id: order_count
+    group: aggregate
+    question: how many orders do we have
+    truth: SELECT COUNT(DISTINCT order_id) FROM automotive.fact_sales
+
+  - id: revenue_2025
+    group: aggregate
+    question: total revenue in 2025
+    truth: >-
+      SELECT SUM(total_sales) FROM automotive.fact_sales
+      WHERE sales_date >= DATE '2025-01-01' AND sales_date < DATE '2026-01-01'
+
+  - id: units_last_month
+    group: aggregate
+    question: units sold last month
+    truth: >-
+      SELECT SUM(order_qty) FROM automotive.fact_sales
+      WHERE sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '1 month'
+        AND sales_date < date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales))
+
+  - id: revenue_ytd
+    group: aggregate
+    question: revenue this year
+    truth: >-
+      SELECT SUM(total_sales) FROM automotive.fact_sales
+      WHERE sales_date >= date_trunc('year', (SELECT MAX(sales_date) FROM automotive.fact_sales))
+
+  # --- breakdowns -------------------------------------------------------------
+  - id: revenue_by_make
+    group: breakdown
+    question: revenue by make
+    truth: >-
+      SELECT v.make, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id GROUP BY 1
+
+  - id: units_by_region_2025
+    group: breakdown
+    question: units sold by region in 2025
+    truth: >-
+      SELECT r.region_name, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01' GROUP BY 1
+
+  - id: revenue_by_car_type_12m
+    group: breakdown
+    question: revenue by car type last 12 months
+    truth: >-
+      SELECT v.car_type, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '11 months'
+      GROUP BY 1
+
+  - id: units_by_engine_type
+    group: breakdown
+    question: units sold by engine type
+    truth: >-
+      SELECT v.engine_type, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id GROUP BY 1
+
+  # --- rankings ---------------------------------------------------------------
+  - id: top5_models_units_ytd
+    group: ranking
+    ordered: true
+    question: top 5 models by units sold this year
+    truth: >-
+      SELECT v.model, SUM(f.order_qty) AS units FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE f.sales_date >= date_trunc('year', (SELECT MAX(sales_date) FROM automotive.fact_sales))
+      GROUP BY 1 ORDER BY units DESC LIMIT 5
+
+  - id: bottom3_makes_revenue_2025
+    group: ranking
+    ordered: true
+    question: bottom 3 makes by revenue in 2025
+    truth: >-
+      SELECT v.make, SUM(f.total_sales) AS revenue FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1 ORDER BY revenue ASC LIMIT 3
+
+  - id: top10_cities_revenue
+    group: ranking
+    ordered: true
+    question: top 10 cities by revenue
+    truth: >-
+      SELECT r.city, SUM(f.total_sales) AS revenue FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      GROUP BY 1 ORDER BY revenue DESC LIMIT 10
+
+  # --- filters ----------------------------------------------------------------
+  - id: tata_revenue_2025
+    group: filter
+    question: Tata revenue in 2025
+    truth: >-
+      SELECT SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make = 'Tata' AND f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+
+  - id: suv_units_by_make_12m
+    group: filter
+    question: SUV units sold by make last 12 months
+    truth: >-
+      SELECT v.make, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.car_type IN ('SUV', 'Compact SUV', 'Mid SUV', 'Premium SUV')
+        AND f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '11 months'
+      GROUP BY 1
+
+  - id: hyundai_models_6m
+    group: filter
+    question: revenue for Hyundai by model last 6 months
+    truth: >-
+      SELECT v.model, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make = 'Hyundai'
+        AND f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '5 months'
+      GROUP BY 1
+
+  # --- trends -----------------------------------------------------------------
+  - id: monthly_revenue_trend
+    group: trend
+    question: monthly revenue trend
+    truth: >-
+      SELECT to_char(date_trunc('month', sales_date), 'YYYY-MM'), SUM(total_sales)
+      FROM automotive.fact_sales
+      WHERE sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '23 months'
+      GROUP BY 1
+
+  - id: units_by_quarter_2025
+    group: trend
+    question: units sold by quarter in 2025
+    truth: >-
+      SELECT to_char(date_trunc('quarter', sales_date), 'YYYY-MM'), SUM(order_qty)
+      FROM automotive.fact_sales
+      WHERE sales_date >= DATE '2025-01-01' AND sales_date < DATE '2026-01-01' GROUP BY 1
+
+  # --- growth -----------------------------------------------------------------
+  - id: region_growth_qoq
+    group: growth
+    ordered: true
+    question: which region grew the most last quarter compared to the previous quarter
+    truth: >-
+      WITH q AS (SELECT date_trunc('quarter', MAX(sales_date)) AS q FROM automotive.fact_sales)
+      SELECT r.region_name,
+             SUM(f.order_qty) FILTER (WHERE f.sales_date >= q.q - INTERVAL '3 months')
+           - SUM(f.order_qty) FILTER (WHERE f.sales_date < q.q - INTERVAL '3 months') AS change
+      FROM automotive.fact_sales f JOIN automotive.dim_region r ON r.region_id = f.region_id, q
+      WHERE f.sales_date >= q.q - INTERVAL '6 months' AND f.sales_date < q.q
+      GROUP BY 1 ORDER BY change DESC
+
+  - id: make_decline_ytd
+    group: growth
+    ordered: true
+    question: which make declined the most this year
+    truth: >-
+      WITH a AS (SELECT MAX(sales_date) + 1 AS e, date_trunc('year', MAX(sales_date))::date AS s
+                 FROM automotive.fact_sales)
+      SELECT v.make,
+             SUM(f.total_sales) FILTER (WHERE f.sales_date >= a.s)
+           - SUM(f.total_sales) FILTER (WHERE f.sales_date < a.s) AS change
+      FROM automotive.fact_sales f JOIN automotive.dim_carline v ON v.carline_id = f.carline_id, a
+      WHERE (f.sales_date >= a.s AND f.sales_date < a.e)
+         OR (f.sales_date >= a.s - INTERVAL '1 year' AND f.sales_date < a.e - INTERVAL '1 year')
+      GROUP BY 1 ORDER BY change ASC
+
+  # --- targets and forecast ---------------------------------------------------
+  - id: units_vs_target_by_make
+    group: variance
+    question: units sold against target by make
+    truth: >-
+      SELECT t.make, SUM(t.target_units) FROM automotive.dim_targets t
+      WHERE t.year_month < date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales) + INTERVAL '1 day')
+      GROUP BY 1
+
+  - id: revenue_vs_forecast_ytd
+    group: variance
+    question: revenue vs forecast by month this year
+    truth: >-
+      SELECT to_char(sales_month, 'YYYY-MM'), SUM(forecast_revenue) FROM automotive.fact_forecast_monthly
+      WHERE sales_month >= date_trunc('year', (SELECT MAX(sales_date) FROM automotive.fact_sales))
+        AND sales_month < date_trunc('year', (SELECT MAX(sales_date) FROM automotive.fact_sales)) + INTERVAL '1 year'
+      GROUP BY 1
+
+  - id: revenue_forecast_next_quarter
+    group: variance
+    question: revenue forecast for next quarter
+    truth: >-
+      SELECT to_char(sales_month, 'YYYY-MM'), SUM(forecast_revenue) FROM automotive.fact_forecast_monthly
+      WHERE sales_month >= date_trunc('quarter', (SELECT MAX(sales_date) FROM automotive.fact_sales)) + INTERVAL '3 months'
+        AND sales_month < date_trunc('quarter', (SELECT MAX(sales_date) FROM automotive.fact_sales)) + INTERVAL '6 months'
+      GROUP BY 1
+
+  # --- follow-ups ---------------------------------------------------------------
+  - id: followup_base
+    group: follow_up
+    question: revenue by make last 12 months
+    truth: >-
+      SELECT v.make, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '11 months'
+      GROUP BY 1
+
+  - id: followup_suv_filter
+    group: follow_up
+    after: followup_base
+    question: only for SUVs
+    truth: >-
+      SELECT v.make, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.car_type IN ('SUV', 'Compact SUV', 'Mid SUV', 'Premium SUV')
+        AND f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '11 months'
+      GROUP BY 1
+
+  - id: followup_metric
+    group: follow_up
+    after: followup_suv_filter
+    question: what about units sold?
+    truth: >-
+      SELECT v.make, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.car_type IN ('SUV', 'Compact SUV', 'Mid SUV', 'Premium SUV')
+        AND f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '11 months'
+      GROUP BY 1
+
+  # --- follow-up chains (Phase 3; plan §6 "follow-ups are edits of the previous question") ---
+  # A: filter, replace the value, widen it
+  - id: chain_a_base
+    group: follow_up
+    question: units sold by region in 2025
+    truth: >-
+      SELECT r.region_name, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01' GROUP BY 1
+
+  - id: chain_a_only_tata
+    group: follow_up
+    after: chain_a_base
+    question: only for Tata
+    truth: >-
+      SELECT r.region_name, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make = 'Tata' AND f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1
+
+  - id: chain_a_what_about
+    group: follow_up
+    after: chain_a_only_tata
+    question: what about Mahindra
+    truth: >-
+      SELECT r.region_name, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make = 'Mahindra' AND f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1
+
+  - id: chain_a_add_kia
+    group: follow_up
+    after: chain_a_what_about
+    question: add Kia
+    truth: >-
+      SELECT r.region_name, v.make, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make IN ('Mahindra', 'Kia') AND f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1, 2
+
+  # B: change the grain, then the measure
+  - id: chain_b_base
+    group: follow_up
+    question: revenue by region in 2025
+    truth: >-
+      SELECT r.region_name, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01' GROUP BY 1
+
+  - id: chain_b_by_quarter
+    group: follow_up
+    after: chain_b_base
+    question: by quarter
+    truth: >-
+      SELECT r.region_name, to_char(date_trunc('quarter', f.sales_date), 'YYYY-MM'), SUM(f.total_sales)
+      FROM automotive.fact_sales f JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01' GROUP BY 1, 2
+
+  - id: chain_b_units_instead
+    group: follow_up
+    after: chain_b_by_quarter
+    question: show units sold instead
+    truth: >-
+      SELECT r.region_name, to_char(date_trunc('quarter', f.sales_date), 'YYYY-MM'), SUM(f.order_qty)
+      FROM automotive.fact_sales f JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01' GROUP BY 1, 2
+
+  # C: drill into one row of the answer
+  - id: chain_c_base
+    group: follow_up
+    question: revenue by region last 12 months
+    truth: >-
+      SELECT r.region_name, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '11 months'
+      GROUP BY 1
+
+  - id: chain_c_drill
+    group: follow_up
+    after: chain_c_base
+    ordered: true
+    question: break West down by dealer
+    # West has 119 dealers; the answer lists the leading ones, so grade the top 10 in order.
+    truth: >-
+      SELECT d.dealer_name, SUM(f.total_sales) AS revenue FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      JOIN automotive.dim_dealer d ON d.dealer_id = f.dealer_id
+      WHERE r.region_name = 'West'
+        AND f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '11 months'
+      GROUP BY 1 ORDER BY revenue DESC LIMIT 10
+
+  # D: refer to the rows of the previous answer
+  - id: chain_d_base
+    group: follow_up
+    ordered: true
+    question: top 5 dealers by revenue in 2025
+    truth: >-
+      SELECT d.dealer_name, SUM(f.total_sales) AS revenue FROM automotive.fact_sales f
+      JOIN automotive.dim_dealer d ON d.dealer_id = f.dealer_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1 ORDER BY revenue DESC LIMIT 5
+
+  - id: chain_d_those
+    group: follow_up
+    after: chain_d_base
+    question: units sold for these dealers
+    # The same five dealers (not the top five by units).
+    truth: >-
+      WITH top5 AS (
+        SELECT f.dealer_id FROM automotive.fact_sales f
+        WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+        GROUP BY 1 ORDER BY SUM(f.total_sales) DESC LIMIT 5)
+      SELECT d.dealer_name, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_dealer d ON d.dealer_id = f.dealer_id
+      WHERE f.dealer_id IN (SELECT dealer_id FROM top5)
+        AND f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1
+
+  # E: drop the period, then start a new question mid-conversation
+  - id: chain_e_base
+    group: follow_up
+    question: revenue by make in 2025
+    truth: >-
+      SELECT v.make, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01' GROUP BY 1
+
+  - id: chain_e_remove_period
+    group: follow_up
+    after: chain_e_base
+    question: remove the year filter
+    truth: >-
+      SELECT v.make, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id GROUP BY 1
+
+  - id: chain_e_new_question
+    group: follow_up
+    after: chain_e_remove_period
+    ordered: true
+    question: top 10 models by units sold
+    truth: >-
+      SELECT v.model, SUM(f.order_qty) AS units FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      GROUP BY 1 ORDER BY units DESC LIMIT 10
+
+  # F: same question for another brand
+  - id: chain_f_base
+    group: follow_up
+    question: Tata revenue by month in 2025
+    truth: >-
+      SELECT to_char(date_trunc('month', f.sales_date), 'YYYY-MM'), SUM(f.total_sales)
+      FROM automotive.fact_sales f JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make = 'Tata' AND f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1
+
+  - id: chain_f_same_for
+    group: follow_up
+    after: chain_f_base
+    question: same for Hyundai
+    truth: >-
+      SELECT to_char(date_trunc('month', f.sales_date), 'YYYY-MM'), SUM(f.total_sales)
+      FROM automotive.fact_sales f JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make = 'Hyundai' AND f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01'
+      GROUP BY 1
+
+  # G: narrow by a family value, keep the split
+  - id: chain_g_base
+    group: follow_up
+    question: units sold by car type last 6 months
+    truth: >-
+      SELECT v.car_type, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '5 months'
+      GROUP BY 1
+
+  - id: chain_g_only_electric
+    group: follow_up
+    after: chain_g_base
+    question: only electric
+    truth: >-
+      SELECT v.car_type, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.engine_type = 'Electric'
+        AND f.sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '5 months'
+      GROUP BY 1
+
+  # H: change the year, then the grain
+  - id: chain_h_base
+    group: follow_up
+    question: units sold by region in 2025
+    truth: >-
+      SELECT r.region_name, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= DATE '2025-01-01' AND f.sales_date < DATE '2026-01-01' GROUP BY 1
+
+  - id: chain_h_other_year
+    group: follow_up
+    after: chain_h_base
+    question: and in 2024?
+    truth: >-
+      SELECT r.region_name, SUM(f.order_qty) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      WHERE f.sales_date >= DATE '2024-01-01' AND f.sales_date < DATE '2025-01-01' GROUP BY 1
+
+  # --- defaults and phrasing (Phase 2: answer instead of asking) -------------------
+  - id: bare_sales
+    group: defaults
+    question: sales
+    truth: >-
+      SELECT to_char(date_trunc('month', sales_date), 'YYYY-MM'), SUM(total_sales)
+      FROM automotive.fact_sales
+      WHERE sales_date >= date_trunc('month', (SELECT MAX(sales_date) FROM automotive.fact_sales)) - INTERVAL '23 months'
+      GROUP BY 1 ORDER BY 1
+
+  - id: bare_performance
+    group: defaults
+    question: show me performance
+    truth: >-
+      SELECT v.make, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id GROUP BY 1
+
+  - id: best_selling_car
+    group: defaults
+    ordered: true
+    question: best selling car
+    truth: >-
+      SELECT v.model, SUM(f.order_qty) AS units FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      GROUP BY 1 ORDER BY units DESC LIMIT 10
+
+  - id: worst_region
+    group: defaults
+    ordered: true
+    question: worst performing region
+    truth: >-
+      SELECT r.region_name, SUM(f.total_sales) AS revenue FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id
+      GROUP BY 1 ORDER BY revenue ASC
+
+  - id: revenue_in_october
+    group: defaults
+    question: how much revenue in october
+    # A month with no year is its latest occurrence (today's year, or last year before October).
+    truth: >-
+      SELECT SUM(total_sales) FROM automotive.fact_sales
+      WHERE date_trunc('month', sales_date) = make_date(
+        EXTRACT(YEAR FROM CURRENT_DATE)::int - (CASE WHEN EXTRACT(MONTH FROM CURRENT_DATE) < 10 THEN 1 ELSE 0 END), 10, 1)
+
+  - id: same_months_two_years
+    group: trend
+    question: revenue jan to mar 2025 vs jan to mar 2024
+    # Phase 4: the same months in both years (it used to keep only Jan-Mar 2025).
+    truth: >-
+      SELECT EXTRACT(YEAR FROM sales_date)::int AS year, SUM(total_sales)
+      FROM automotive.fact_sales
+      WHERE EXTRACT(YEAR FROM sales_date)::int IN (2024, 2025)
+        AND EXTRACT(MONTH FROM sales_date)::int BETWEEN 1 AND 3
+      GROUP BY 1 ORDER BY 1
+
+  - id: top3_models_per_brand
+    group: defaults
+    question: top 3 models per brand
+    truth: >-
+      SELECT make, model, units FROM (
+        SELECT v.make, v.model, SUM(f.order_qty) AS units,
+               ROW_NUMBER() OVER (PARTITION BY v.make ORDER BY SUM(f.order_qty) DESC) AS rn
+        FROM automotive.fact_sales f JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+        GROUP BY 1, 2) ranked
+      WHERE rn <= 3
+
+  - id: turnover_per_zone
+    group: defaults
+    question: turnover per zone
+    truth: >-
+      SELECT r.region_name, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_region r ON r.region_id = f.region_id GROUP BY 1
+
+  - id: misspelled_brand_models
+    group: defaults
+    question: revnue by mahindar models
+    truth: >-
+      SELECT v.model, SUM(f.total_sales) FROM automotive.fact_sales f
+      JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
+      WHERE v.make = 'Mahindra' GROUP BY 1
+
+  # --- conversation (no SQL) ------------------------------------------------------
+  - {id: hello, group: small_talk, question: "hi", no_sql: true}
+  - {id: thanks, group: small_talk, question: "thanks!", no_sql: true}
+  - {id: who_are_you, group: small_talk, question: "who are you?", no_sql: true}
+  - {id: help, group: small_talk, question: "what can you do?", no_sql: true}
+  - {id: weather, group: small_talk, question: "what is the weather in Pune today", no_sql: true}

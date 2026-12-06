@@ -11,6 +11,7 @@ stay in the chat service so they can use the live database.
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -93,6 +94,9 @@ class SemanticQuery:
     resolved: list[dict[str, Any]] = field(default_factory=list)
     contextual: bool = False
     defaulted_grain: bool = False
+    # The plan as the question was read, before a v1 template added its defaults (a total
+    # with no grain becomes a monthly series there). The v2 engine compiles from this.
+    understood: QuestionPlan | None = None
 
     def structured_plan(self) -> dict[str, Any]:
         """The business plan SQL is generated from (never from the raw prompt)."""
@@ -253,6 +257,7 @@ def plan_semantic_query(
         query.path = "template"
         return query
     grain_before = plan.time_grain
+    query.understood = copy.deepcopy(plan)
     hit = resolve_template(industry, rewritten, plan=plan, pack=pack)
     if hit is not None:
         query.sql = hit.sql

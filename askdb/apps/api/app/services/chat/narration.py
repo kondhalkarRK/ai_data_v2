@@ -103,16 +103,51 @@ class _Measure:
         return f"{change:.0%}" if change is not None and change > 0.005 else None
 
 
-def narrate(columns: list[str], rows: list[dict[str, Any]]) -> Narration | None:
-    """Return a narration for the result shape, or ``None`` when there is nothing numeric."""
+def narrate(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    *,
+    complete: bool = True,
+    lowest_first: bool = False,
+) -> Narration | None:
+    """Return a narration for the result shape, or ``None`` when there is nothing numeric.
+
+    ``complete`` is False when the rows are only part of the answer (a Top-N list or a
+    cut-off result). Shares and totals are then not stated: they would be shares of the
+    rows shown, not of the real total.
+    """
     if not columns or not rows:
         return None
     measures = _measures(columns, rows)
     if not measures:
         return None
     primary = measures[0]
-    label_col = next((c for c in columns if c not in {m.column for m in measures}), None)
+    label_cols = [c for c in columns if c not in {m.column for m in measures}]
+    label_col = label_cols[0] if label_cols else None
+    if label_col is not None and len(label_cols) > 1:
+        # "Top 3 models per brand": the brand repeats on every row, so name rows by the
+        # column that is unique ("Swift leads…", not "Maruti Suzuki ahead of Maruti Suzuki").
+        if len({str(row.get(label_col)) for row in rows}) < len(rows):
+            label_col = next(
+                (
+                    c
+                    for c in label_cols[1:]
+                    if len({str(row.get(c)) for row in rows}) == len(rows)
+                ),
+                label_col,
+            )
     seed = _seed(columns, rows)
+
+    crossed = _across_periods(label_cols, rows, primary)
+    if crossed is not None:
+        category, points, periods = crossed
+        story = _ranking(points, category, primary, [], rows, seed, complete=complete)
+        how = "Summed" if primary.additive else "Averaged"
+        scope = f"over the {periods} {_plural('period') if periods != 1 else 'period'} shown"
+        if not complete:
+            scope += " (the result was cut off, so totals cover only these rows)"
+        story.summary = f"{how} {scope}: {story.summary}"
+        return story
 
     if label_col is None or len(rows) == 1:
         return _single(rows[0], label_col, measures)
@@ -120,8 +155,17 @@ def narrate(columns: list[str], rows: list[dict[str, Any]]) -> Narration | None:
     if len(points) < 2:
         return _single(rows[0], label_col, measures)
     if _is_time(label_col, points):
-        return _trend(points, primary, seed)
-    return _ranking(points, label_col, primary, measures[1:], rows, seed)
+        return _trend(points, primary, seed, complete=complete)
+    return _ranking(
+        points,
+        label_col,
+        primary,
+        measures[1:],
+        rows,
+        seed,
+        complete=complete,
+        lowest_first=lowest_first,
+    )
 
 
 ResultShape = Literal[
@@ -138,6 +182,7 @@ def describe_result(
     row_limit: int | None = None,
     preview: int = 5,
     max_measures: int = 3,
+    truncated: bool | None = None,
 ) -> dict[str, Any]:
     """Shape and display hints for the UI, derived only from the executed result.
 
@@ -154,7 +199,8 @@ def describe_result(
         "preview": [],
         "previewTruncated": False,
         "chartSuitable": False,
-        "mayBeTruncated": bool(row_limit and n >= row_limit),
+        # The executor fetches one extra row, so it knows; the row-count guess is a fallback.
+        "mayBeTruncated": truncated if truncated is not None else bool(row_limit and n >= row_limit),
     }
     if not columns or n == 0:
         return profile
@@ -237,7 +283,9 @@ def _single(row: dict[str, Any], label_col: str | None, measures: list[_Measure]
     return Narration(summary=summary, highlights=highlights)
 
 
-def _trend(points: list[tuple[str, float]], measure: _Measure, seed: int) -> Narration:
+def _trend(
+    points: list[tuple[str, float]], measure: _Measure, seed: int, *, complete: bool = True
+) -> Narration:
     if all(_ISO_PERIOD.match(label) for label, _ in points):
         points = sorted(points, key=lambda item: item[0])
     labels = [label for label, _ in points]
@@ -291,7 +339,7 @@ def _trend(points: list[tuple[str, float]], measure: _Measure, seed: int) -> Nar
     latest = _pct_change(values[-2], last) if len(values) >= 3 else None
     if latest is not None:
         highlights.append(f"Latest period vs the one before: {latest:+.0%}.")
-    if measure.additive and len(points) > 2:
+    if measure.additive and complete and len(points) > 2:
         highlights.append(f"Total across {len(points)} periods: {measure.fmt(sum(values))}.")
     spread = _cv(values)
     if spread is not None and spread > 0.25 and len(points) >= 4:
@@ -376,6 +424,9 @@ def _ranking(
     others: list[_Measure],
     rows: list[dict[str, Any]],
     seed: int,
+    *,
+    complete: bool = True,
+    lowest_first: bool = False,
 ) -> Narration:
     ranked = sorted(points, key=lambda item: item[1], reverse=True)
     values = [value for _, value in ranked]
@@ -383,7 +434,8 @@ def _ranking(
     leader, top = ranked[0]
     runner_up, second = ranked[1]
     bottom_name, bottom = ranked[-1]
-    total = sum(values) if measure.additive else 0.0
+    # Shares are only true when every row of the answer is present.
+    total = sum(values) if measure.additive and complete else 0.0
     mean = sum(values) / n
     dim = _dimension(label_col)
     name = measure.label
@@ -391,17 +443,26 @@ def _ranking(
     risk = measure.lower_is_better
     gap = _pct_change(second, top)
     gap_text = measure.gap(top, second)
-    if risk:
+    if lowest_first and not risk:
+        # "Worst performing region": the user asked for the bottom, so lead with it.
+        next_name, next_value = ranked[-2]
+        low_gap = measure.gap(next_value, bottom)
+        summary = f"{bottom_name} is lowest on {name} at {measure.fmt(bottom)}"
+        summary += (
+            f"; {next_name} is {low_gap} higher." if low_gap else f", level with {next_name}."
+        )
+    elif risk:
         summary = f"{leader} has the highest {name} at {measure.fmt(top)}"
     else:
         lead_verb = _pick(["leads", "tops the list for", "comes out ahead on"], seed)
         summary = f"{leader} {lead_verb} {name} at {measure.fmt(top)}"
-    if total > 0 and measure.additive:
-        summary += f", {top / total:.0%} of the total"
-    if gap_text:
-        summary += f", {gap_text} {'above' if risk else 'ahead of'} {runner_up}."
-    else:
-        summary += f", essentially level with {runner_up}."
+    if not (lowest_first and not risk):
+        if total > 0 and measure.additive:
+            summary += f", {top / total:.0%} of the total"
+        if gap_text:
+            summary += f", {gap_text} {'above' if risk else 'ahead of'} {runner_up}."
+        else:
+            summary += f", essentially level with {runner_up}."
 
     highlights: list[str] = []
     if n >= 4 and total > 0:
@@ -481,6 +542,33 @@ def _ranking(
 # Helpers -----------------------------------------------------------------------------
 
 
+def _across_periods(
+    label_cols: list[str], rows: list[dict[str, Any]], measure: _Measure
+) -> tuple[str, list[tuple[str, float]], int] | None:
+    """Brand x month results: one value per category, totalled (or averaged) over periods.
+
+    Ranking such rows directly compares a brand with itself in another month ("Maruti
+    Suzuki ... ahead of Maruti Suzuki"). Returns (category column, points, period count).
+    """
+    if len(label_cols) != 2:
+        return None
+    timed = [c for c in label_cols if _is_time(c, _points(rows, c, measure.column))]
+    if len(timed) != 1:
+        return None
+    category = next(c for c in label_cols if c not in timed)
+    sums: dict[str, list[float]] = {}
+    for label, value in _points(rows, category, measure.column):
+        sums.setdefault(label, []).append(value)
+    if len(sums) < 2 or len(sums) == len(rows):
+        return None  # each category once: an ordinary ranking already reads correctly
+    points = [
+        (label, sum(vals) if measure.additive else sum(vals) / len(vals))
+        for label, vals in sums.items()
+    ]
+    periods = len({_label(row.get(timed[0])) for row in rows if row.get(timed[0]) is not None})
+    return category, points, periods
+
+
 def _measures(columns: list[str], rows: list[dict[str, Any]]) -> list[_Measure]:
     found: list[_Measure] = []
     sample = rows[: min(len(rows), 20)]
@@ -492,6 +580,8 @@ def _measures(columns: list[str], rows: list[dict[str, Any]]) -> list[_Measure]:
         lowered = column.lower()
         if index == 0 and len(columns) > 1 and any(h in lowered for h in _TIME_HINTS):
             continue
+        if lowered in {"year", "quarter", "month", "week", "day", "fiscal_year"}:
+            continue  # "make, year, revenue": the year is a label, not a measure
         if lowered.endswith("_id") or lowered in {"id", "rank", "row_number"}:
             continue
         kind = _kind(lowered)

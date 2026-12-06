@@ -21,6 +21,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.core.config import Industry, Settings
+from app.services.chat.chat_vocabulary import load_chat_vocabulary
 from app.services.chat.question_understanding import QuestionPlan, filter_predicate
 from app.services.llm import active_llm, complete_chat, complete_text
 
@@ -170,41 +171,39 @@ async def generate_validated_sql(
     return outcome
 
 
+# Fallbacks for packs whose chat_vocabulary.yaml has no `llm` section (automotive's has).
 _INDUSTRY_METRICS: dict[Industry, str] = {
-    Industry.AUTOMOTIVE: (
-        "revenue, units sold, orders, average selling price, market share, growth, "
-        "running total, moving average"
-    ),
     Industry.INSURANCE: (
         "written premium, earned premium, claims incurred, claims paid, claim count, "
         "loss ratio, claim severity, claim frequency, renewal rate, approval rate"
     ),
 }
 _INDUSTRY_DIMENSIONS: dict[Industry, str] = {
-    Industry.AUTOMOTIVE: (
-        "month, quarter, year, brand, model, car type, fuel type, colour, city, state, "
-        "region, dealer, salesperson"
-    ),
     Industry.INSURANCE: (
         "month, quarter, year, product, line of business, coverage type, coverage tier, "
         "agent, channel, branch, region, state, claim status, claim type, policy status"
     ),
 }
 _VALUE_KEYS: dict[Industry, tuple[str, ...]] = {
-    Industry.AUTOMOTIVE: ("make", "car_type", "engine_type", "state_code", "city"),
     Industry.INSURANCE: ("line_of_business", "coverage_type", "channel_name", "state_name"),
 }
+# Used when a pack gives no synonyms/examples of its own.
+_DEFAULT_SYNONYMS = "turnover or money made = revenue"
+_DEFAULT_EXAMPLES: tuple[tuple[str, str | None], ...] = (
+    ("what is our profit margin", None),
+)
 
 
 def interpretation_vocabulary(industry: Industry, resolver: Any) -> str:
+    hints = load_chat_vocabulary(industry).llm
     values: list[str] = []
-    for key in _VALUE_KEYS[industry]:
+    for key in hints.value_keys or _VALUE_KEYS.get(industry, ()):
         names = resolver.canonical_values(key)[:15] if resolver is not None else []
         if names:
             values.append(f"{key}: {', '.join(names)}")
     return (
-        f"Metrics: {_INDUSTRY_METRICS[industry]}\n"
-        f"Dimensions: {_INDUSTRY_DIMENSIONS[industry]}\n"
+        f"Metrics: {hints.metrics or _INDUSTRY_METRICS.get(industry, '')}\n"
+        f"Dimensions: {hints.dimensions or _INDUSTRY_DIMENSIONS.get(industry, '')}\n"
         + "\n".join(values)
     )
 
@@ -221,19 +220,32 @@ async def interpret_question(
     model_override: str | None = None,
 ) -> tuple[str | None, int, int]:
     """Restate a question in governed vocabulary. Returns (question or None, tokens in, out)."""
+    # Verified live 2026-12-05 (gemini-3.5-flash-lite): a bare "use ONLY the listed words"
+    # rule made the model refuse plain synonyms ("turnover per zone"). It now maps synonyms,
+    # plurals and spelling onto the listed terms and refuses only questions about other data.
+    hints = load_chat_vocabulary(industry).llm
+    examples = "".join(
+        f'"{ask}" -> {json.dumps({"question": answer})}\n'
+        for ask, answer in (hints.examples or _DEFAULT_EXAMPLES)
+    )
     system = (
-        f"You rewrite {industry.value} analytics questions for a governed semantic layer. "
-        "Use ONLY the metrics, dimensions and values listed. Keep every brand, place, "
-        "period and filter the user gave; never invent one. If the question cannot be "
-        'expressed with this vocabulary, return {"question": null}. Otherwise return JSON '
-        '{"question": "<one short question>"} and nothing else.\n\n'
+        f"You rewrite {industry.value} analytics questions for a governed semantic layer.\n"
+        "Rewrite the question using the metrics, dimensions and values listed below. Map "
+        "synonyms, plurals, spelling mistakes and casual wording onto the closest listed term "
+        f"({hints.synonyms or _DEFAULT_SYNONYMS}). Keep every name, place, period, filter and "
+        "ranking word (top, best, least, worst) the user gave; never invent one and never "
+        "drop one.\n"
+        'Return {"question": null} only when the question asks for data that is not listed '
+        "(profit, margin, inventory, customers' names) or is not about this data at all.\n"
+        'Reply with JSON only: {"question": "<one short question>"}.\n'
+        f"Examples:\n{examples}\n"
         f"{vocabulary}"
     )
     result = await complete_text(
         settings=settings,
         system=system,
         user=question,
-        max_tokens=120,
+        max_tokens=200,
         model_override=model_override,
     )
     found = _JSON.search(result.content or "")

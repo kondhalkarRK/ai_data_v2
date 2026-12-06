@@ -44,6 +44,149 @@ unavailable:
       - Units sold by month
       - Top dealers by revenue
 
+# How users name each way of splitting the data (regex, case-insensitive). The key is the
+# chat dimension. Month/quarter/half/year words are built in; list only this domain's splits.
+dimension_words:
+  - dimension: car_type
+    patterns: ['\bcar\s+types?\b', '\bvehicle\s+types?\b', '\bbody\s+(?:style|type)s?\b', '\bsegments?\b']
+  - dimension: colour
+    patterns: ['\bpaint\s+colou?r\b', '\bcolou?rs?\b', '\bpaint\b']
+  - dimension: engine_type
+    patterns: ['\bfuel(?:\s+types?)?\b', '\bengine\s+types?\b', '\bpowertrains?\b']
+  - dimension: make
+    patterns: ['\bbrands?\b', '\bmakes?\b', '\bmanufacturers?\b', '\boems?\b', '\bcarmakers?\b', '\bautomakers?\b']
+  - dimension: model
+    patterns:
+      - '\bmodels?\s+with\b'
+      - '\bmodels?\s+(?:that|where|showing|having)\b'
+      - '\bby\s+model\b'
+      - '\bmodels?\s+(?:per|within\s+each|in\s+each|for\s+each)\b'
+      - '\beach\s+model\b'
+      - '\bby\s+(?:[a-z-]+\s+){1,2}models\b'   # "revenue by Mahindra models"
+  - dimension: dealer
+    patterns: ['\bdealers?\b']
+  - dimension: salesperson
+    patterns: ['\bsalespersons?\b', '\bsalespeople\b', '\bsales\s*rep\b']
+  - dimension: region
+    patterns:
+      - '\b(?:by|per|across|which|each)\s+(?:regions?|zones?)\b'
+      - '\bregions\b'
+      - '\bregion[-\s]?wise\b'
+      - '\bzone[-\s]?wise\b'
+      - '\bregional\s+average\b'
+  - dimension: city
+    patterns: ['\b(?:by|per|across|which|each|every)\s+cit(?:y|ies)\b', '\bcities\b', '\bcity[-\s]?wise\b']
+  - dimension: state
+    patterns: ['\bstates?\b', '\bstate[-\s]?wise\b']
+
+# Defaults policy: a bare ask is answered as a concrete question, and the note says what
+# was assumed so a follow-up can redirect. Matched on the lower-cased question without
+# trailing punctuation: `asks` exactly, `patterns` as full-match regexes.
+default_readings:
+  - reading: revenue trend by month
+    note: Read “sales” as revenue by month; ask for units or orders to switch.
+    asks: [sales, show sales, show me sales, give me sales, what is sales, what's sales]
+    patterns:
+      - '^(?:show\s+(?:me\s+)?|what\s+is\s+(?:the\s+)?|give\s+me\s+)?(?:the\s+)?(?:overall\s+)?(?:sales\s+trends?|trends?|trend\s+of\s+sales|sales\s+over\s+time)$'
+      - '^how\s+(?:are|is)\s+(?:our\s+|the\s+)?(?:sales|business)\s+(?:doing|going|looking|trending)$'
+  - reading: revenue by make
+    note: Read “performance” as revenue by brand; name a region or dealer to switch.
+    asks: [performance, show performance, show me performance, how is performance]
+
+  - reading: revenue growth by month
+    note: Read “growth” as revenue growth by month; ask for units or orders to switch.
+    asks: [growth, show growth, show me growth, what is growth]
+
+# Words naming what a question is about (regex, case-insensitive). The keys are the chat's
+# entity kinds: salesperson, dealer, vehicle, region, brand (a make split) and model.
+entity_words:
+  salesperson: ['\b(?:salesperson|salespersons|salespeople|sales\s*rep|sales\s*reps|sales\s*executive|sales\s*consultant|sales\s*advisor|salesman|salesmen|who\s+sold)\b']
+  dealer: ['\b(?:dealer|dealers|dealership|dealerships|showroom|showrooms|outlet|outlets)\b']
+  vehicle: ['\b(?:car|cars|vehicle|vehicles|model|models|automobile|automobiles|carline)\b']
+  region: ['\b(?:region|regions|geo|geography|market|city|cities)\b']
+  brand: ['\b(?:brand|brands|make|makes|manufacturer|manufacturers|oem|oems|carmakers?|automakers?)\b']
+  model: ['\b(?:models?|carlines?|variants?)\b']
+
+# Filter columns that tell what a question is about: naming a brand alone ("Maruti")
+# makes it a vehicle question, naming a city makes it a region question.
+entity_columns:
+  vehicle: [carline_name, model, make, car_type, engine_type]
+  region: [region_name, city, state_code, country]
+
+# Words that always mean one filter value. `value: "{1}"` takes the captured letter.
+value_rules:
+  - {pattern: '\b(sedans?|saloons?)\b', column: automotive.dim_carline.car_type, value: Sedan, label: Car type = Sedan}
+  - {pattern: '\b(suvs?|sport\s+utility|crossovers?)\b', column: automotive.dim_carline.car_type, value: SUV, label: Car type = SUV}
+  - {pattern: '\b(hatchbacks?|hatch)\b', column: automotive.dim_carline.car_type, value: Hatchback, label: Car type = Hatchback}
+  - {pattern: '\b(muvs?)\b', column: automotive.dim_carline.car_type, value: MUV, label: Car type = MUV}
+  - {pattern: '\b(coupes?)\b', column: automotive.dim_carline.car_type, value: Coupe, label: Car type = Coupe}
+  - {pattern: '\b(ev|evs|electric(?:\s+vehicle|\s+car)?s?|battery\s+electric|bev)\b', column: automotive.dim_carline.engine_type, value: Electric, label: Engine type = Electric}
+  # Case-sensitive so the article in "a grade" is never read as grade A.
+  - {pattern: '\b[Gg]rade[-\s]+([ABCabc])\b|\b([ABC])[-\s]+[Gg]rade\b', case_sensitive: true, column: automotive.dim_dealer.dealer_grade, value: '{1}', label: 'Dealer grade = {value}'}
+
+# Filter column -> the dimension that splits by it (several named values are compared).
+filter_dimensions: {make: make, model: model, car_type: car_type, engine_type: engine_type, city: city, colour_name: colour, state_code: state, dealer_grade: dealer_grade, dealer_name: dealer}
+
+# Splits answering the same question as an entity's default ("which colour sells most"
+# replaces the default model list).
+dimension_families:
+  model: [make, model, car_type, engine_type, colour]
+
+# Words after "per / for each / within each" that name the ranking partition.
+scope_words: {make: make, makes: make, brand: make, brands: make, manufacturer: make, oem: make, model: model, models: model, segment: car_type, type: car_type, body: car_type, fuel: engine_type, colour: colour, color: colour, dealer: dealer}
+
+# "Are we hitting target?" names no measure: this one is used, and the answer says so.
+plan_metric: revenue
+
+# Filter columns describing what was asked about, and where ("MG SUV revenue in Mumbai").
+subject_columns: [make, model, engine_type, car_type, colour_name]
+place_columns: [city, region_name]
+# The main named thing: listed when a name isn't found, and used in suggestions.
+lead_column: make
+# Fact table -> date column. The first is the main fact ("data as of" on every answer).
+date_columns:
+  automotive.fact_sales: sales_date
+# Offered as "Top <subject> by <metric>" when a ranking names no subject.
+ranking_subjects: [brand, model, dealer, salesperson]
+
+# "Why did revenue fall?" is answered by what moved it most between the two periods, split by
+# the first of these that the question does not pin to one value (Tata -> by model).
+driver_splits: [make, model, region]
+
+# Follow-up chips: splits offered after an answer, in this order, as {dimension: word shown}.
+followup_splits: {make: brand, region: region, model: model, dealer: dealer, car_type: car type}
+
+# What the chat says, in this domain's words.
+messages:
+  unknown_name: “{term}” isn't a brand, model or city in the sales data.
+  known_values: Available brands include {values}.
+  unknown_name_option: Top brand by revenue
+  unsupported_title: That isn't in the sales data yet
+  timeout_hint: "A narrower period or a single brand will be faster:"
+  suggestions: [Revenue by month, Top brand by revenue, Maruti Suzuki sales by year, Market share by brand, SUV sales by year]
+  scoped_suggestions: ["{scope} sales by month", "{scope} sales by year", "{scope} revenue by year", "{scope} units sold by year"]
+  one_value_suggestions: ["Top selling {value} model", "{value} market share by year"]
+  several_values_suggestions: ["Compare {values} sales by year"]
+
+# The LLM fallback rewrites unusual wording into these terms.
+llm:
+  metrics: revenue, units sold, orders, average selling price, market share, growth, running total, moving average
+  dimensions: month, quarter, year, brand, model, car type, fuel type, colour, city, state, region, dealer, salesperson
+  value_keys: [make, car_type, engine_type, state_code, city]
+  synonyms: turnover or money made = revenue, zone = region, showroom = dealer, kias = Kia, electric ones = fuel type Electric
+  examples:
+    - {ask: turnover per zone, question: revenue by region}
+    - {ask: how much did we make from kias in 2025, question: Kia revenue in 2025}
+    - {ask: what is our profit margin, question: null}
+
+# Offered when a question names no measure ("show me the numbers").
+vague_options:
+  - Total Revenue
+  - Total Units Sold
+  - Total Orders
+  - Revenue trend by month
+  - Revenue by region
+
 # Model names that are also everyday words. They only resolve to the model when
 # the brand is named alongside them or the word is followed by model/car.
 generic_value_words: [city, venue, punch, safari, elevate, comet, amaze, rapid, superb, seal,

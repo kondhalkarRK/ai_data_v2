@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import re
 
+import sqlglot
+from sqlglot import exp
+
 _BLOCKED_START = re.compile(
     r"^\s*(drop|delete|truncate|update|insert|alter|create|replace|merge|call|exec|"
     r"copy|attach|detach|export|import|pragma|vacuum|analyze|grant|revoke|set|reset)\b",
@@ -50,6 +53,41 @@ def sql_is_safe(sql: str) -> tuple[bool, str]:
         return False, f"Dangerous function blocked: {dangerous.group(1)}."
     if not re.search(r"\bSELECT\b", statement, re.IGNORECASE):
         return False, "Only SELECT queries are permitted."
+    return _ast_check(statement)
+
+
+_WRITE_NODES = (
+    exp.Insert,
+    exp.Update,
+    exp.Delete,
+    exp.Merge,
+    exp.Create,
+    exp.Drop,
+    exp.Alter,
+    exp.Command,
+    exp.Into,
+    exp.Lock,
+)
+
+
+def _ast_check(statement: str) -> tuple[bool, str]:
+    """Second opinion from the parsed statement; the regex checks above already passed.
+
+    SQL that SQLGlot can't parse keeps the regex verdict so valid Postgres isn't rejected
+    just because the parser lacks a feature.
+    """
+    try:
+        trees = [t for t in sqlglot.parse(statement, read="postgres") if t is not None]
+    except sqlglot.errors.SqlglotError:
+        return True, ""
+    if len(trees) != 1:
+        return False, "Chained statements are blocked."
+    root = trees[0]
+    if not isinstance(root, exp.Query):
+        return False, "Only SELECT queries and read-only CTEs are permitted."
+    for node in root.walk():
+        if isinstance(node, _WRITE_NODES):
+            return False, f"Statement contains a write operation: {type(node).__name__.upper()}."
     return True, ""
 
 

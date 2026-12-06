@@ -46,11 +46,11 @@ def test_orders_per_year_resolves_formula_and_sql() -> None:
     assert planned.chart_type == "line"
 
 
-def test_bare_sales_stops_before_sql() -> None:
+def test_bare_sales_is_answered_with_the_default() -> None:
     planned = plan_semantic_query(Industry.AUTOMOTIVE, "Show me sales")
-    assert planned.plan.is_ambiguous
-    assert planned.sql is None
-    assert planned.path == "clarification"
+    assert not planned.plan.is_ambiguous
+    assert planned.sql is not None
+    assert planned.path != "clarification"
 
 
 def test_chart_follows_intent() -> None:

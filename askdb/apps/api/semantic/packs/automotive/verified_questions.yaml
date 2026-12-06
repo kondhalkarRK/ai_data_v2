@@ -1,0 +1,16 @@
+# Verified questions (learning loop, Phase 7).
+#
+# When a real question was misread, an admin adds how it should be read. The chat then plans
+# `reads_as` through the normal pipeline (same rules, same governed SQL), and shows
+# "Read as ..." so the user sees the reading. Matching ignores case and punctuation.
+#
+# Where entries come from: Admin Center -> Chat quality lists thumbs-down answers and
+# questions that keep needing clarification, each with an entry ready to paste here.
+# Prefer fixing words in chat_vocabulary.yaml when a whole family of questions is misread;
+# use this file for one-off phrasings. Edits apply without a restart.
+version: "1.0"
+verified:
+  - question: how are we doing
+    reads_as: revenue trend by month
+  - question: who sells the most
+    reads_as: top 10 dealers by units sold

@@ -200,6 +200,10 @@ def _from_row(settings: Settings, row: AppSetting) -> GovernedLlm:
 
 async def sync_llm_config(session: AsyncSession, settings: Settings) -> GovernedLlm:
     """Refresh this process's copy from ``app_settings``; keep the old copy if unreadable."""
+    if settings.llm_ignore_saved_setting:
+        # TEMPORARY testing override: the environment default wins over the saved choice.
+        set_active_llm(None)
+        return active_llm(settings)
     try:
         row = await session.get(AppSetting, SETTING_KEY)
     except Exception:

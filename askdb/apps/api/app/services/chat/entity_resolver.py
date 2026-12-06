@@ -17,13 +17,13 @@ import difflib
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from functools import lru_cache
-from pathlib import Path
 from typing import Any, Literal
 
-import yaml
-
-from app.core.config import APP_ROOT, Industry
+from app.services.chat.chat_vocabulary import (  # noqa: F401  (re-exported)
+    ChatVocabulary,
+    load_chat_vocabulary,
+    normalize,
+)
 from app.services.chat.question_understanding import ExtractedFilter
 from app.services.chat.spell import edit_distance
 
@@ -71,7 +71,13 @@ _STOPWORDS = frozenset(
     trend chart graph table plot line bar view data report numbers figures kpi kpis
     rank ranking ranked leading popular much india indian wise business line lines
     target targets fiscal financial half first second third fourth past trailing recent
-    latest
+    latest forecast forecasts forecasted projection projections projected plan planned
+    budget budgeted actual actuals variance achievement accuracy against quota quotas
+    upcoming coming future
+    why explain explains drove drive drives driving driver drivers cause caused causes
+    causing reason reasons behind contributed contributing contributes
+    drop drops dropped fall falls fell falling decline declined declining rise rose risen
+    grew grow growing increase increased decrease decreased
     """.split()  # noqa: SIM905
 )
 # Period words: quarters, halves, fiscal years and month names are time, never names.
@@ -178,43 +184,6 @@ class Resolution:
 
     def trace(self) -> list[dict[str, Any]]:
         return [match.to_dict() for match in sorted(self.matches, key=lambda item: item.start)]
-
-
-@dataclass(frozen=True, slots=True)
-class ChatVocabulary:
-    unavailable: tuple[tuple[tuple[str, ...], str, str, tuple[str, ...]], ...] = ()
-    generic_value_words: frozenset[str] = frozenset()
-    known_words: frozenset[str] = frozenset()
-
-
-def normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", (text or "").casefold())).strip()
-
-
-@lru_cache(maxsize=8)
-def load_chat_vocabulary(industry: Industry, packs_dir: str | None = None) -> ChatVocabulary:
-    """Chat-only rules from ``semantic/packs/<industry>/chat_vocabulary.yaml``."""
-    root = Path(packs_dir) if packs_dir else APP_ROOT / "semantic" / "packs"
-    path = root / industry.value / "chat_vocabulary.yaml"
-    if not path.is_file():
-        return ChatVocabulary()
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    unavailable = tuple(
-        (
-            tuple(normalize(str(term)) for term in item.get("terms") or [] if str(term).strip()),
-            str(item.get("kind") or "metric"),
-            " ".join(str(item.get("message") or "").split()),
-            tuple(str(alt) for alt in item.get("alternatives") or []),
-        )
-        for item in raw.get("unavailable") or []
-    )
-    return ChatVocabulary(
-        unavailable=unavailable,
-        generic_value_words=frozenset(
-            normalize(str(w)) for w in raw.get("generic_value_words") or []
-        ),
-        known_words=frozenset(normalize(str(w)) for w in raw.get("known_words") or []),
-    )
 
 
 _GENERIC_SUFFIXES = re.compile(

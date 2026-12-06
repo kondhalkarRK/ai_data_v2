@@ -27,7 +27,13 @@ from app.models.user import User
 from app.rag.feature import rag_enabled
 from app.rag.generation import grounded_document_reply
 from app.semantic.service import SemanticService
+from app.services.analytics.catalog import Catalog
 from app.services.catalog import EntityCatalogService
+from app.services.chat.chat_vocabulary import (
+    all_vocabularies,
+    load_chat_vocabulary,
+    verified_reading,
+)
 from app.services.chat.clarification import (
     Clarification,
     interpretation,
@@ -35,25 +41,19 @@ from app.services.chat.clarification import (
     recovery_for_failure,
     resolution_notes,
 )
-from app.services.chat.conversation_context import is_contextual_followup, plan_state
+from app.services.chat.conversation_context import plan_state, result_entities
 from app.services.chat.conversation_memory import (
     DocumentContext,
     ResultMeta,
     SessionMemory,
-    analytical_expired,
     append_general_chat,
     append_recent_turn,
     assert_memory_scope,
     build_analytical_context,
-    clear_pending,
     empty_memory,
-    follow_up_context_status,
     is_refresh_request,
-    plan_state_from_memory,
     resolve_incoming_message,
     revalidate_plan_for_scope,
-    revalidate_prior_state_for_scope,
-    revalidate_stored_plan_for_scope,
     session_memory_storage_error,
     set_pending_clarification,
 )
@@ -63,6 +63,7 @@ from app.services.chat.decision_engine import (
     decide_route,
     interpretation_options,
 )
+from app.services.chat.engine_v2 import V2Compiled, choose_sql, compile_v2, narrate_v2
 from app.services.chat.failures import (
     FailureInfo,
     classify_database,
@@ -72,7 +73,6 @@ from app.services.chat.failures import (
 )
 from app.services.chat.follow_up_guard import data_vocabulary_hit, follow_up_guard_allows_sql
 from app.services.chat.intents import (
-    is_out_of_bounds,
     is_surprise_me,
     is_whatif,
     parse_whatif,
@@ -86,7 +86,6 @@ from app.services.chat.llm_assist import (
 )
 from app.services.chat.message_classifier import (
     rule_route_interrupts_analytical_context,
-    template_general_chat,
     template_out_of_scope_live,
     template_scope_declined,
     template_unsupported,
@@ -117,6 +116,7 @@ from app.services.chat.response_meta import (
     detect_anomalies,
     extract_query_meta,
     merge_hybrid_evidence,
+    plan_followups,
     resolve_grounded_on,
     semantic_followups,
     source_database_label,
@@ -128,7 +128,11 @@ from app.services.chat.semantic_context import (
     validate_sql_against_plan,
 )
 from app.services.chat.semantic_query_planner import PIPELINE_STAGES, recommend_chart
-from app.services.chat.sql_limits import ensure_result_limit
+from app.services.chat.sql_limits import (
+    ensure_result_limit,
+    has_stricter_limit,
+    trailing_limit,
+)
 from app.services.chat.templates import list_templates
 from app.services.chat.trust import compute_trust_score
 from app.services.chat.value_dictionary import (
@@ -175,13 +179,8 @@ def _needs_clarification() -> Confidence:
     return Confidence("needs_clarification", 0, ["Asked for clarification instead of guessing"])
 
 
+# Fallback for packs without `messages.suggestions` in chat_vocabulary.yaml.
 RECOVERY_OPTIONS: dict[Industry, list[str]] = {
-    Industry.AUTOMOTIVE: [
-        "Revenue by month",
-        "Top brand by revenue",
-        "Maruti Suzuki sales by year",
-        "SUV sales by state",
-    ],
     Industry.INSURANCE: [
         "Written premium by month",
         "Loss ratio by month",
@@ -193,7 +192,9 @@ RECOVERY_OPTIONS: dict[Industry, list[str]] = {
 
 def recovery_frames(industry: Industry) -> list[str]:
     """Last-resort answer when anything unexpected breaks: suggestions, never a stack trace."""
-    options = RECOVERY_OPTIONS.get(industry, RECOVERY_OPTIONS[Industry.AUTOMOTIVE])
+    options = list(load_chat_vocabulary(industry).messages.suggestions[:4]) or list(
+        RECOVERY_OPTIONS.get(industry, [])
+    )
     message = "I couldn't finish that one. These questions answer instantly:"
     return [
         _sse(
@@ -307,6 +308,14 @@ class ChatService:
         self.last_history: QueryHistory | None = None
         self.session_memory_persisted: bool = True
 
+    def _row_cap(self) -> int:
+        """Rows shown per answer."""
+        return max(1, min(self._settings.nlq_default_result_limit, self._settings.sql_max_result_rows))
+
+    def _fetch_limit(self) -> int:
+        """One extra row so a cut-off result is reported, never hidden."""
+        return self._row_cap() + 1
+
     def _cache_scope(self) -> str:
         governed = active_llm(self._settings)
         return f"rag-mode-v1|user:{self._user.id}|{self._region_scope.cache_key()}|llm:{governed.provider}:{governed.model}"
@@ -322,7 +331,12 @@ class ChatService:
         }
 
     def _result_profile(
-        self, columns: list[str], rows: list[dict[str, Any]], plan: Any
+        self,
+        columns: list[str],
+        rows: list[dict[str, Any]],
+        plan: Any,
+        *,
+        truncated: bool | None = None,
     ) -> dict[str, Any] | None:
         """Presentation hints from the executed result; never blocks or alters the answer."""
         try:
@@ -331,7 +345,8 @@ class ChatService:
                 rows,
                 intent=getattr(plan, "intent", None),
                 analysis=getattr(plan, "analysis", None),
-                row_limit=self._settings.nlq_default_result_limit,
+                row_limit=self._row_cap(),
+                truncated=truncated,
             )
         except Exception:
             logger.debug("result profile unavailable", exc_info=True)
@@ -987,6 +1002,9 @@ class ChatService:
         # Spell correction -> rewrite -> resolver (exact, synonym, fuzzy, alias,
         # glossary) -> intent -> planner -> governed SQL -> plan validation.
         semantic_t0 = time.perf_counter()
+        # Learning loop: a reviewed reading of this exact question (pack verified_questions.yaml)
+        # is planned instead, through the same pipeline; the UI shows "Read as ...".
+        verified = None if prior_state else verified_reading(self._industry, question)
         planned = plan_with_rewrites(
             lambda text: plan_turn(
                 self._industry,
@@ -998,7 +1016,7 @@ class ChatService:
                 prior_state=prior_state,
                 surprise_sql=surprise_sql,
             ),
-            question,
+            verified or question,
             enabled=self._settings.chat_question_rewrites_enabled,
         )
         turn = planned.turn
@@ -1213,6 +1231,11 @@ class ChatService:
                 original_question=question,
                 clarifies=clar.message,
                 options=clar.options,
+                term=(
+                    turn.resolution.unresolved[0].text
+                    if turn.clarify_reason == "unresolved" and len(turn.resolution.unresolved) == 1
+                    else ""
+                ),
             )
             await self._save_session_memory(conversation, session_memory)
             options = clar.options or interpretation_options(
@@ -1333,8 +1356,18 @@ class ChatService:
             history.row_count = len(cached.rows)
             history.status = "completed"
             history.latency_ms = latency_ms
-            history.trust_breakdown = {"path": cached.path, "cacheHit": True}
+            history.trust_breakdown = {
+                "path": cached.path,
+                "cacheHit": True,
+                "queryState": plan_state(plan),
+            }
             await self._app.flush()
+            # A cached answer is still this conversation's latest question: follow-ups
+            # ("only for 2025") must apply to it, not to the question before it.
+            self._remember_answer(
+                session_memory, plan, question, cached.columns, len(cached.rows), cached.rows
+            )
+            await self._save_session_memory(conversation, session_memory)
             yield _sse(
                 "done",
                 {
@@ -1372,6 +1405,30 @@ class ChatService:
         yield _progress("sql", completed_steps, slow=maybe_slow())
 
         governed_sql = turn.governed_sql
+        engine_mode = self._settings.chat_engine
+        v2_compiled: V2Compiled | None = None
+        engine_used = "v1"
+        v1_plan = plan  # the v1 SQL's own plan, if the database rejects v2's SQL
+        if engine_mode != "v1" and semantic_pack is not None:
+            # v2 reads the plan as understood, not one a v1 template padded with a month split.
+            understood = planned.understood or plan
+            v2_compiled = compile_v2(
+                understood, turn.question, Catalog(self._industry, semantic_pack)
+            )
+            governed_sql, engine_used = choose_sql(engine_mode, governed_sql, v2_compiled)
+            if engine_used == "v2":
+                plan = understood
+            logger.info(
+                "chat_engine mode=%s used=%s v1_sql=%s v2=%s",
+                engine_mode,
+                engine_used,
+                bool(turn.governed_sql),
+                json.dumps(v2_compiled.trace(), default=str),
+            )
+            yield _sse(
+                "stage",
+                {"stage": "engine", "mode": engine_mode, "used": engine_used, **v2_compiled.trace()},
+            )
         sql_text: str | None = governed_sql
         path = planned.path
         glossary_matches = planned.glossary_matches
@@ -1511,8 +1568,15 @@ class ChatService:
             alternate_interpretations = interpretation_options(
                 plan, industry=self._industry, question=question, limit=3
             )
+        if engine_used == "v2" and v2_compiled is not None and sql_text == v2_compiled.sql:
+            notes.extend(v2_compiled.notes)
         if not ai_generated:
-            yield _sse("stage", {"stage": "template", "title": planned.title})
+            title = (
+                v2_compiled.title
+                if engine_used == "v2" and v2_compiled is not None and v2_compiled.title
+                else planned.title
+            )
+            yield _sse("stage", {"stage": "template", "title": title})
         narrative += " ".join(notes)
 
         if scenario is not None:
@@ -1531,6 +1595,7 @@ class ChatService:
 
         rows: list[dict[str, Any]] = []
         columns: list[str] = []
+        truncated = False
         validation_status = "skipped"
         data_as_of: str | None = data_as_of_hint
         dq_failed = False
@@ -1539,7 +1604,7 @@ class ChatService:
         chart_payload: dict[str, Any] | None = None
 
         if sql_text:
-            sql_text = ensure_result_limit(sql_text, self._settings.nlq_default_result_limit)
+            sql_text = ensure_result_limit(sql_text, self._fetch_limit())
             completed_steps.append("sql")
             yield _progress("validate", completed_steps, slow=maybe_slow())
             val_t0 = time.perf_counter()
@@ -1573,6 +1638,17 @@ class ChatService:
                         await self._recover_analytics()
                         last_exc = repair_exc
                         candidate = proposal
+                if not repaired_ok and engine_used == "v2" and turn.governed_sql:
+                    # The database rejected v2's SQL: the v1 governed SQL answers before any
+                    # AI rewrite, so a compiler bug never turns into AI-written SQL.
+                    fallback = ensure_result_limit(turn.governed_sql, self._fetch_limit())
+                    try:
+                        await self._analytics.execute(text(f"EXPLAIN {fallback}"))
+                        logger.warning("v2 SQL rejected by the database, v1 answered: %s", last_exc)
+                        sql_text, path, plan = fallback, planned.path, v1_plan
+                        engine_used, repaired_ok, validation_status = "v1", True, "passed"
+                    except Exception:
+                        await self._recover_analytics()
                 if not repaired_ok and llm_ready:
                     repaired = await self._llm_repair(
                         question=turn.question,
@@ -1587,9 +1663,7 @@ class ChatService:
                         ai_generated = True
                         path = "semantic_llm"
                 if not repaired_ok and governed_sql and sql_text != governed_sql:
-                    fallback = ensure_result_limit(
-                        governed_sql, self._settings.nlq_default_result_limit
-                    )
+                    fallback = ensure_result_limit(governed_sql, self._fetch_limit())
                     try:
                         await self._analytics.execute(text(f"EXPLAIN {fallback}"))
                         sql_text, path, repaired_ok = fallback, planned.path, True
@@ -1671,10 +1745,8 @@ class ChatService:
                 await self._analytics.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
                 result = await self._analytics.execute(text(sql_text))
                 mappings = result.mappings().all()
-                cap = min(
-                    self._settings.nlq_default_result_limit,
-                    self._settings.sql_max_result_rows,
-                )
+                cap = self._row_cap()
+                truncated = len(mappings) > cap
                 capped = mappings[:cap]
                 columns = list(capped[0].keys()) if capped else list(result.keys())
                 rows = [{key: _jsonable(value) for key, value in row.items()} for row in capped]
@@ -1699,7 +1771,7 @@ class ChatService:
                     {
                         "rows": rows,
                         "rowCount": len(rows),
-                        "truncated": False,
+                        "truncated": truncated,
                     },
                 )
             render_t0 = time.perf_counter()
@@ -1783,12 +1855,38 @@ class ChatService:
             citations = []
 
         query_meta = extract_query_meta(sql_text)
+        # A Top-N is only part of the answer when it filled its limit (the SQL's LIMIT, or
+        # the plan's N, which v2 applies as a rank filter); a LIMIT 500 that returned 360
+        # rows is the whole result.
+        kept = trailing_limit(sql_text) if sql_text else None
+        top_n = plan.limit if plan is not None and plan.intent == "ranking" else None
+        complete_result = not truncated and not (
+            sql_text
+            and has_stricter_limit(sql_text, self._fetch_limit())
+            and kept is not None
+            and len(rows) >= kept
+        ) and not (top_n and len(rows) >= top_n)
         insights = build_insights(
             narrative=narrative,
             columns=columns,
             rows=rows,
             path=path,
+            complete=complete_result,
+            lowest_first=bool(
+                plan is not None
+                and plan.intent == "ranking"
+                and plan.order_direction == "asc"
+            ),
         )
+        if truncated:
+            insights["executive"] = (
+                f"{insights.get('executive', '').rstrip()} Showing the first {len(rows)} rows "
+                "of a longer result."
+            ).strip()
+        if engine_used == "v2" and v2_compiled is not None and sql_text:
+            v2_story = narrate_v2(v2_compiled, columns, rows)
+            if v2_story:
+                insights["executive"] = v2_story
         if decision.route == "hybrid" and citations:
             insights = merge_hybrid_evidence(
                 insights,
@@ -1836,13 +1934,14 @@ class ChatService:
             "ambiguityFlag": ambiguity_flag,
             "validationStatus": validation_status,
             "rowCount": len(rows),
+            "truncated": truncated,
             "executionTimeMs": timings.execution_ms,
             "sourceDatabase": source_database_label(self._industry),
             "dataAsOf": data_as_of,
             "timings": timings.to_dict(),
             "queryMeta": query_meta.to_dict(),
             "insights": insights,
-            "resultProfile": self._result_profile(columns, rows, plan),
+            "resultProfile": self._result_profile(columns, rows, plan, truncated=truncated),
             "anomalies": detect_anomalies(columns, rows) if rows else [],
             "alternateInterpretations": alternate_interpretations,
             "queryPlan": planned.trace(),
@@ -1873,44 +1972,44 @@ class ChatService:
             "queryState": plan_state(plan),
             "confidence": confidence.to_dict(),
             "decision": route_decision.to_dict(),
+            # Learning loop (quality report): which engine answered, and whether a reviewed
+            # reading was used.
+            "engine": engine_used,
+            "verified": bool(verified),
+            "readAs": reinterpreted,
         }
         history.latency_ms = latency_ms
         history.status = "completed"
         await self._app.flush()
 
-        if plan is not None and sql_text and validation_status == "passed":
-            ok_scope, _ = revalidate_plan_for_scope(plan, question, self._region_scope)
-            if ok_scope:
-                session_memory.analytical = build_analytical_context(
-                    plan=plan,
-                    question=question,
-                    result_meta=ResultMeta(
-                        row_count=len(rows),
-                        column_names=tuple(columns),
-                    ),
-                    prior=session_memory.analytical,
-                )
+        # Every answered question becomes the follow-up context, including repaired SQL.
+        if sql_text and validation_status in {"passed", "auto_repaired"}:
+            self._remember_answer(session_memory, plan, question, columns, len(rows), rows)
         await self._save_session_memory(conversation, session_memory)
 
-        scoped = (
-            plan_suggestions(plan, industry=self._industry, question=question, limit=3)
-            if plan.filters
-            else []
-        )
-        followups = list(
-            dict.fromkeys(
-                [
-                    *(item for item in scoped if item not in alternate_interpretations),
-                    *semantic_followups(
-                        self._industry,
-                        dimensions=query_meta.dimensions_used,
-                        metrics=query_meta.metrics_used,
-                        tables=query_meta.tables_used,
-                        path=path,
-                    ),
-                ]
+        # Chips come from the answered plan (they keep its filters and period); packs
+        # without `followup_splits` keep the older scoped + table-based suggestions.
+        followups = plan_followups(plan, self._industry)
+        if followups is None:
+            scoped = (
+                plan_suggestions(plan, industry=self._industry, question=question, limit=3)
+                if plan.filters
+                else []
             )
-        )[:5]
+            followups = list(
+                dict.fromkeys(
+                    [
+                        *(item for item in scoped if item not in alternate_interpretations),
+                        *semantic_followups(
+                            self._industry,
+                            dimensions=query_meta.dimensions_used,
+                            metrics=query_meta.metrics_used,
+                            tables=query_meta.tables_used,
+                            path=path,
+                        ),
+                    ]
+                )
+            )[:5]
         yield _sse("followups", {"items": followups})
 
         if not documents_allowed and sql_text and path != "fallback" and not turn.contextual:
@@ -1956,6 +2055,29 @@ class ChatService:
             },
         )
 
+    def _remember_answer(
+        self,
+        session_memory: SessionMemory,
+        plan: QuestionPlan | None,
+        question: str,
+        columns: list[str],
+        row_count: int,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Store the answered plan as the context the next follow-up applies to."""
+        if plan is None:
+            return
+        ok_scope, _ = revalidate_plan_for_scope(plan, question, self._region_scope)
+        if not ok_scope:
+            return
+        plan.result_dimension, plan.result_values = result_entities(plan, columns, rows or [])
+        session_memory.analytical = build_analytical_context(
+            plan=plan,
+            question=question,
+            result_meta=ResultMeta(row_count=row_count, column_names=tuple(columns)),
+            prior=session_memory.analytical,
+        )
+
     async def _llm_repair(
         self,
         *,
@@ -1988,7 +2110,7 @@ class ChatService:
             await self._record_usage(outcome.model, outcome.prompt_tokens, outcome.completion_tokens)
         if not outcome.sql:
             return None
-        candidate = ensure_result_limit(outcome.sql, self._settings.nlq_default_result_limit)
+        candidate = ensure_result_limit(outcome.sql, self._fetch_limit())
         try:
             await self._analytics.execute(text(f"EXPLAIN {candidate}"))
         except Exception:
@@ -2010,11 +2132,14 @@ class ChatService:
         )
 
     async def _industry_data_as_of(self) -> str | None:
-        probes = {
-            Industry.AUTOMOTIVE: ("automotive.fact_sales", "sales_date"),
-            Industry.INSURANCE: ("insurance.fact_claims", "reported_date"),
-        }
-        table, col = probes[self._industry]
+        # The pack's first `date_columns` entry is its main fact; insurance keeps its probe.
+        dated = load_chat_vocabulary(self._industry).date_columns
+        if dated:
+            table, col = next(iter(dated.items()))
+        elif self._industry is Industry.INSURANCE:
+            table, col = "insurance.fact_claims", "reported_date"
+        else:
+            return None
         try:
             result = await self._analytics.execute(text(f"SELECT MAX({col}) AS as_of FROM {table}"))
             value = result.scalar_one_or_none()
@@ -2032,9 +2157,11 @@ class ChatService:
             "fact_claims": "reported_date",
             "insurance.fact_policy_monthly": "accounting_month",
             "fact_policy_monthly": "accounting_month",
-            "automotive.fact_sales": "sales_date",
-            "fact_sales": "sales_date",
         }
+        for vocab in all_vocabularies():
+            for table, column in (vocab.date_columns or {}).items():
+                date_cols[table.lower()] = column
+                date_cols[table.rsplit(".", 1)[-1].lower()] = column
         for table in meta.tables_used:
             col = date_cols.get(table.lower()) or date_cols.get(table.split(".")[-1].lower())
             if not col:

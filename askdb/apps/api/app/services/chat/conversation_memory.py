@@ -53,6 +53,16 @@ _NON_DATA_PENDING = re.compile(
 )
 
 
+# An answer that is a question of its own: three or more words naming a measure,
+# or opening like a request ("show units by region in 2025", "top 5 dealers").
+_STANDALONE = re.compile(
+    r"^(?=(?:\S+\s+){2,}\S)(?:"
+    r"(?:show|what|what's|how|which|who|top|bottom|compare|list|give|plot|chart)\b"
+    r"|.*\b(?:units?|revenue|sales|sold|turnover|orders?|asp|targets?|forecast)\b)",
+    re.I,
+)
+
+
 @dataclass(slots=True)
 class ResultMeta:
     row_count: int = 0
@@ -125,6 +135,8 @@ class PendingClarification:
     clarifies: str
     options: tuple[str, ...] = ()
     asked_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # The words we could not read ("tesla"); the answer takes their place.
+    term: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -132,6 +144,7 @@ class PendingClarification:
             "clarifies": self.clarifies,
             "options": list(self.options),
             "askedAt": self.asked_at.isoformat(),
+            "term": self.term,
         }
 
     @classmethod
@@ -140,6 +153,7 @@ class PendingClarification:
             original_question=str(raw.get("originalQuestion") or ""),
             clarifies=str(raw.get("clarifies") or ""),
             options=tuple(str(o) for o in (raw.get("options") or [])),
+            term=str(raw.get("term") or ""),
             asked_at=datetime.fromisoformat(raw["askedAt"])
             if raw.get("askedAt")
             else datetime.now(UTC),
@@ -340,11 +354,13 @@ def set_pending_clarification(
     original_question: str,
     clarifies: str,
     options: list[str] | None = None,
+    term: str = "",
 ) -> None:
     memory.pending = PendingClarification(
         original_question=original_question.strip(),
         clarifies=clarifies.strip(),
         options=tuple(options or ()),
+        term=term.strip(),
     )
 
 
@@ -360,12 +376,19 @@ def resolve_incoming_message(
     pending = memory.pending
     if pending is None:
         return question.strip(), False
-    if _pending_abandoned(question, pending):
-        clear_pending(memory)
-        return question.strip(), False
-    combined = f"{pending.original_question} {question.strip()}".strip()
+    answer = question.strip()
     clear_pending(memory)
-    return combined, True
+    if _pending_abandoned(answer, pending):
+        return answer, False
+    # A whole new question replaces the one we asked about.
+    if answer.lower() not in {o.lower() for o in pending.options} and _STANDALONE.search(answer):
+        return answer, False
+    # "Which brand did you mean?" -> "Tata": the answer takes the unknown word's place.
+    if pending.term:
+        slot = re.compile(rf"(?<!\w){re.escape(pending.term)}(?!\w)", re.I)
+        if slot.search(pending.original_question):
+            return slot.sub(lambda _m: answer, pending.original_question, count=1), True
+    return f"{pending.original_question} {answer}".strip(), True
 
 
 def _pending_abandoned(question: str, pending: PendingClarification) -> bool:
@@ -452,6 +475,9 @@ def validated_plan_is_structured(plan_dict: dict[str, Any]) -> bool:
         "partitionBy",
         "aggregation",
         "filters",
+        # Row labels of the answer (dimension values from the warehouse, not user text).
+        "resultDimension",
+        "resultValues",
     }
     if not allowed_top.issuperset(plan_dict.keys()):
         return False

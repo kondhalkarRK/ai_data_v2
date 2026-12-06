@@ -72,6 +72,13 @@ CASES: list[tuple[str, list[str], list[dict[str, Any]], str]] = [
         [{"dealer_name": f"Dealer {i}", "units_sold": 5000 - i} for i in range(200)],
         "breakdown",
     ),
+    (
+        # More rows than the answer shows: reported as truncated, never hidden.
+        "Units sold by dealer",
+        ["dealer_name", "units_sold"],
+        [{"dealer_name": f"Dealer {i}", "units_sold": 5000 - i} for i in range(260)],
+        "breakdown",
+    ),
     ("Revenue by region", ["region_name", "revenue"], [], "empty"),
 ]
 
@@ -162,3 +169,27 @@ async def test_follow_up_keeps_metric_and_profile(memory_chat, pack) -> None:
     assert profile["rowCount"] == 1
     assert profile["preview"][0]["label"] == "South"
     assert profile["preview"][0]["values"][0]["text"].endswith("300")  # currency-formatted
+
+
+@pytest.mark.asyncio
+async def test_follow_up_after_cached_answer_uses_the_cached_question(memory_chat, pack) -> None:  # noqa: F811
+    """A cache hit is still the latest question; the next follow-up must apply to it."""
+    service, conv, _ = memory_chat
+    snapshot = ValueDictionarySnapshot(
+        Industry.AUTOMOTIVE, seed_values_for_industry(Industry.AUTOMOTIVE)
+    )
+    rows = [{"region_name": "North", "revenue": 500}, {"region_name": "South", "revenue": 300}]
+    with patch(
+        "app.services.chat.service.get_value_dictionary", AsyncMock(return_value=snapshot)
+    ):
+        _wire(service, pack, rows, ["region_name", "revenue"])  # also clears the cache
+        await _collect_stream(service, "Revenue by region", conv.id)
+        await _collect_stream(service, "Units sold by colour", conv.id)
+        cached = await _collect_stream(service, "Revenue by region", conv.id)
+        assert any(ev == "stage" and data.get("stage") == "cache_hit" for ev, data in cached)
+        events = await _collect_stream(service, "What about South?", conv.id)
+
+    sql = _event(events, "sql")["sql"].lower()
+    assert "south" in sql
+    assert "total_sales" in sql  # revenue from the cached question, not units by colour
+    assert "colour" not in sql

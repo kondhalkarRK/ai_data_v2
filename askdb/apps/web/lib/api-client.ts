@@ -102,6 +102,15 @@ async function toApiError(response: Response): Promise<ApiError> {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const response = await send(path, options);
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+/** Send with session cookies, CSRF and one refresh-and-retry; throws ApiError unless 2xx. */
+async function send(path: string, options: RequestOptions): Promise<Response> {
   const { body, industry, skipRefresh, headers, ...rest } = options;
   const method = (rest.method ?? "GET").toUpperCase();
 
@@ -118,7 +127,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     if (csrf) requestHeaders.set(CSRF_HEADER, csrf);
   }
 
-  const send = (): Promise<Response> =>
+  const attempt = (): Promise<Response> =>
     fetch(`${API_BASE_URL}${path}`, {
       ...rest,
       method,
@@ -130,7 +139,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   let response: Response;
   try {
-    response = await send();
+    response = await attempt();
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") throw error;
     const hint =
@@ -152,18 +161,14 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         const csrf = readCookie(CSRF_COOKIE);
         if (csrf) requestHeaders.set(CSRF_HEADER, csrf);
       }
-      response = await send();
+      response = await attempt();
     }
   }
 
   if (!response.ok) {
     throw await toApiError(response);
   }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-  return (await response.json()) as T;
+  return response;
 }
 
 export const apiClient = {
@@ -177,6 +182,9 @@ export const apiClient = {
     request<T>(path, { ...options, method: "PUT", body }),
   delete: <T>(path: string, options?: RequestOptions) =>
     request<T>(path, { ...options, method: "DELETE" }),
+  /** POST and hand back the open response, for reading a server-sent event stream. */
+  stream: (path: string, body?: unknown, options?: RequestOptions) =>
+    send(path, { ...options, method: "POST", body }),
 };
 
 export { API_BASE_URL };

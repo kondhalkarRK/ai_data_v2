@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 
 from app.core.config import Industry
-from app.services.chat.entity_match import match_entities, resolve_with_entity_match
+from app.services.chat.entity_match import match_entities
 from app.services.chat.question_understanding import understand_question
 from app.services.chat.semantic_context import validate_sql_against_plan
 from app.services.chat.sql_limits import ensure_result_limit
@@ -119,14 +119,12 @@ def test_dealers_above_regional_average_use_dealer_region_join() -> None:
     assert ok, reason
 
 
-def test_top_selling_car_is_ambiguous() -> None:
+def test_top_selling_car_defaults_to_units_by_model() -> None:
+    # Phase 2 defaults policy: "best selling" means units sold; no question asked.
     plan = understand_question(Industry.AUTOMOTIVE, "Top selling car")
-    assert plan.is_ambiguous
-    msg, opts = resolve_with_entity_match(Industry.AUTOMOTIVE, "Top selling car")
-    assert msg is not None
-    assert len(opts) >= 3
-    assert any("units" in o.lower() for o in opts)
-    assert any("revenue" in o.lower() for o in opts)
+    assert not plan.is_ambiguous
+    assert plan.metric == "units" and plan.dimensions == ["model"]
+    assert any("units sold" in note for note in plan.notes)
 
 
 def test_vehicle_synonyms_match_entity() -> None:

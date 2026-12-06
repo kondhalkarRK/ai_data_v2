@@ -46,5 +46,5 @@ def test_harness_preplan_matches_frozen_baseline_with_classifier_disabled() -> N
         assert old.get("plan_expect_match", "n/a") == row.plan_expect_match
 
     metrics = compute_metrics(stage0_rows(rows))
-    assert metrics["correct"] == 53
+    assert metrics["correct"] == 54  # hy-02 "Why did revenue drop…" now plans (Phase 6)
     assert metrics["total"] == 79

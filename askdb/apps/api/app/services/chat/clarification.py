@@ -12,11 +12,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from app.core.config import Industry
+from app.services.chat.chat_vocabulary import load_chat_vocabulary
 from app.services.chat.question_understanding import QuestionPlan
 
 ClarificationKind = Literal["clarify", "unsupported", "unresolved", "recovery"]
 
-_SCOPE_COLUMNS = ("make", "model", "car_type", "engine_type", "city", "region_name", "colour_name")
 _METRIC_LABEL = {
     "revenue": "revenue",
     "units": "units sold",
@@ -63,16 +63,25 @@ def _values(plan: QuestionPlan | None, column: str) -> list[str]:
     ]
 
 
+def _places(plan: QuestionPlan) -> list[str]:
+    """Values of the first place column the question named (city before region)."""
+    for column in load_chat_vocabulary(plan.industry).place_columns:
+        if values := _values(plan, column):
+            return values
+    return []
+
+
 def scope_label(plan: QuestionPlan | None) -> str:
     """Business scope in words: "MG", "Maruti Suzuki SUV", "MG and Kia in Mumbai"."""
     if plan is None:
         return ""
+    vocab = load_chat_vocabulary(plan.industry)
     subject: list[str] = []
-    for column in ("make", "model", "engine_type", "car_type", "colour_name"):
+    for column in vocab.subject_columns:
         values = _values(plan, column)
         if values:
             subject.append(" and ".join(values))
-    places = _values(plan, "city") or _values(plan, "region_name")
+    places = _places(plan)
     text = " ".join(subject)
     if places:
         text = f"{text} in {' and '.join(places)}".strip()
@@ -86,14 +95,14 @@ def interpretation(plan: QuestionPlan | None) -> str:
     metric = _METRIC_LABEL.get(plan.metric, "sales")
     subject = " ".join(
         " and ".join(values)
-        for column in ("make", "model", "engine_type", "car_type")
+        for column in load_chat_vocabulary(plan.industry).subject_columns
         if (values := _values(plan, column))
     )
     text = f"{subject} {metric}".strip()
     dims = [d.replace("_", " ") for d in plan.dimensions]
     if dims:
         text += " by " + " and ".join(dims)
-    places = _values(plan, "city") or _values(plan, "region_name")
+    places = _places(plan)
     if places:
         text += f" in {' and '.join(places)}"
     if plan.period is not None:
@@ -119,28 +128,19 @@ def plan_suggestions(
             "Top agents by premium",
         ]
         return _dedupe(options, question, limit)
+    vocab = load_chat_vocabulary(industry)
+    messages = vocab.messages
     scope = scope_label(plan)
-    makes = _values(plan, "make")
-    if scope:
-        options = [
-            f"{scope} sales by month",
-            f"{scope} sales by year",
-            f"{scope} revenue by year",
-            f"{scope} units sold by year",
-        ]
-        if len(makes) == 1:
-            options.append(f"Top selling {makes[0]} model")
-            options.append(f"{makes[0]} market share by year")
-        elif len(makes) > 1:
-            options.insert(0, f"Compare {' and '.join(makes)} sales by year")
+    leads = _values(plan, vocab.lead_column) if vocab.lead_column else []
+    if scope and messages.scoped_suggestions:
+        options = [s.replace("{scope}", scope) for s in messages.scoped_suggestions]
+        if len(leads) == 1:
+            options.extend(s.replace("{value}", leads[0]) for s in messages.one_value_suggestions)
+        elif len(leads) > 1:
+            joined = " and ".join(leads)
+            options[:0] = [s.replace("{values}", joined) for s in messages.several_values_suggestions]
     else:
-        options = [
-            "Revenue by month",
-            "Top brand by revenue",
-            "Maruti Suzuki sales by year",
-            "Market share by brand",
-            "SUV sales by year",
-        ]
+        options = list(messages.suggestions)
     return _dedupe(options, question, limit)
 
 
@@ -179,7 +179,7 @@ def assess_resolution(
         ] or plan_suggestions(plan, industry=industry, question=question)
         return Clarification(
             kind="unsupported",
-            title="That isn't in the sales data yet",
+            title=load_chat_vocabulary(industry).messages.unsupported_title,
             message=term.message,
             options=_dedupe(options, question, 4),
         )
@@ -197,13 +197,14 @@ def assess_resolution(
         )
         options = [f"{name} {metric_word} by year" for name in names[:3]]
     else:
+        messages = load_chat_vocabulary(industry).messages
         known = ", ".join((brands or [])[:6])
-        message = (
-            f"\u201c{term.text}\u201d isn't a brand, model or city in the sales data."
-            + (f" Available brands include {known}." if known else "")
-        )
+        message = messages.unknown_name.replace("{term}", term.text)
+        if known and messages.known_values:
+            message += " " + messages.known_values.replace("{values}", known)
         options = [f"{name} {metric_word} by year" for name in (brands or [])[:3]]
-        options.append("Top brand by revenue")
+        if messages.unknown_name_option:
+            options.append(messages.unknown_name_option)
     return Clarification(
         kind="unresolved",
         title="Did you mean…",
@@ -241,7 +242,7 @@ def recovery_for_failure(
     elif category == "timeout":
         message = (
             f"\u201c{understood}\u201d took too long over the full history. "
-            "A narrower period or a single brand will be faster:"
+            + load_chat_vocabulary(industry).messages.timeout_hint
         )
     elif category == "semantic":
         message = (

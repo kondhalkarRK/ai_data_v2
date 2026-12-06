@@ -283,9 +283,12 @@ async def get_optional_scoped_analytics(
     registry: Annotated[DatabaseRegistry, Depends(get_registry)],
     scope: RegionScopeDep,
 ) -> AsyncIterator[AsyncConnection | None]:
+    # Only a failure to open the connection falls back to None. Errors raised by the
+    # endpoint (quota, validation, ...) are thrown back in at the yield and must pass
+    # through untouched: catching them and yielding again turns them into a 500.
     try:
-        async with registry.analytics_connection(industry) as connection:
-            yield RegionScopedConnection(connection, industry, scope)  # type: ignore[misc]
+        manager = registry.analytics_connection(industry)
+        connection = await manager.__aenter__()
     except Exception:
         logging.getLogger(__name__).warning(
             "Analytics SQL connection unavailable; "
@@ -293,3 +296,11 @@ async def get_optional_scoped_analytics(
             exc_info=True,
         )
         yield None
+        return
+    try:
+        yield RegionScopedConnection(connection, industry, scope)  # type: ignore[misc]
+    except BaseException as exc:
+        if not await manager.__aexit__(type(exc), exc, exc.__traceback__):
+            raise
+    else:
+        await manager.__aexit__(None, None, None)

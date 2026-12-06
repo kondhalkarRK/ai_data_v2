@@ -1,12 +1,13 @@
 "use client";
 
-import { Activity, Bot, Database, DatabaseZap, Gauge, ScrollText, ShieldCheck } from "lucide-react";
+import { Activity, Bot, Database, DatabaseZap, Gauge, ScrollText, ShieldCheck, ThumbsUp } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import * as React from "react";
 
 import {
   AiGovernancePanel,
   AuditCenterPanel,
+  ChatQualityPanel,
   GovernanceDashboardPanel,
   LlmUsagePanel,
   SemanticAdminPanel,
@@ -24,6 +25,7 @@ const TABS = [
   { id: "ai", label: "LLM Settings", icon: Bot, panel: AiGovernancePanel },
   { id: "governance", label: "Hybrid AI Dashboard", icon: Activity, panel: GovernanceDashboardPanel },
   { id: "usage", label: "LLM Usage", icon: Gauge, panel: LlmUsagePanel },
+  { id: "quality", label: "Chat Quality", icon: ThumbsUp, panel: ChatQualityPanel },
   { id: "trust", label: "Data Trust Admin", icon: ShieldCheck, panel: TrustAdminPanel },
   { id: "semantic", label: "Semantic Admin", icon: Database, panel: SemanticAdminPanel },
   { id: "catalog", label: "Entity Catalog (Admin)", icon: DatabaseZap, panel: EntityCatalogAdminPanel },

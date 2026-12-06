@@ -10,15 +10,21 @@ from app.services.chat.question_understanding import QuestionPlan
 
 ChatRoute = Literal["sql", "knowledge", "hybrid"]
 
-DOCUMENT_CUES = (
+# Generic words that only mean "documents" when a document is also named:
+# "summarize sales for 2025" is a data question, "summarize the dealer report" is not.
+GENERIC_DOCUMENT_CUES = (
     "summarize",
+    "summarise",
     "summary of",
-    "report say",
-    "report says",
     "key findings",
     "key finding",
     "concerns",
     "recommendations",
+)
+
+DOCUMENT_CUES = (
+    "report say",
+    "report says",
     "policy document",
     "policy wording",
     "what does the document",
@@ -80,7 +86,23 @@ def explicit_document_question(question: str) -> bool:
         return False
     if re.search(r"\b(?:document|uploaded|pdf|memo|warranty|policy|procedure|escalat\w*)\b", q):
         return True
-    return any(cue in q for cue in DOCUMENT_CUES)
+    return has_document_cue(q)
+
+
+def has_document_cue(question: str) -> bool:
+    """Document phrasing; generic words ("summarize", "key findings") need a named document."""
+    q = (question or "").casefold()
+    if any(cue in q for cue in DOCUMENT_CUES):
+        return True
+    if any(cue in q for cue in GENERIC_DOCUMENT_CUES):
+        return bool(_NAMED_DOCUMENT.search(q))
+    return False
+
+
+_NAMED_DOCUMENT = re.compile(
+    r"\b(?:documents?|reports?|pdfs?|memos?|files?|uploaded|uploads?|policy|policies|"
+    r"circulars?|handbook|manual|deck)\b"
+)
 
 
 def route_question(

@@ -223,10 +223,12 @@ def test_year_literals_become_filters(snapshot: ValueDictionarySnapshot, pack: A
     assert "= 2024" in planned.sql
 
 
-def test_scope_less_sales_trend_asks_for_scope() -> None:
+def test_scope_less_sales_trend_answers_with_the_default() -> None:
+    # Phase 2 defaults policy: answer with the monthly revenue trend and say so.
     plan = understand_question(AUTO, "Sales trend")
-    assert plan.is_ambiguous
-    assert "Maruti Suzuki sales trend" in plan.ambiguity_options
+    assert not plan.is_ambiguous
+    assert plan.metric == "revenue" and plan.dimensions == ["month"]
+    assert any("revenue by month" in note for note in plan.notes)
 
 
 def test_unresolved_brand_asks_instead_of_answering_unfiltered(

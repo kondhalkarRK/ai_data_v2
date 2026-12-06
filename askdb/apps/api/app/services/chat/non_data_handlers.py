@@ -237,6 +237,12 @@ def _region_dimensions(pack: Any | None) -> list[str]:
     ]
 
 
+_ABOUT_ME = re.compile(
+    r"^\s*(?:who|what)\s+are\s+you\b|^\s*what\s+(?:can|do)\s+you\s+do\b|^\s*what\s+can\s+i\s+ask\b"
+    r"|^\s*how\s+can\s+you\s+help\b|^\s*help\s*[?!.]*$"
+)
+
+
 def app_help_reply(
     question: str,
     *,
@@ -252,6 +258,26 @@ def app_help_reply(
             "describe its metrics. Please try again shortly."
         )
     low = q.lower()
+
+    if _ABOUT_ME.search(low):
+        from app.services.chat.chat_vocabulary import load_chat_vocabulary
+
+        vocab = load_chat_vocabulary(industry)
+        measures = _measure_labels(pack)[:8]
+        splits = [word for _, word in vocab.followup_splits] or _region_dimensions(pack)
+        reply = (
+            f"I'm the Ask DB data assistant for your {industry.value} data. Ask in plain "
+            "language and I answer with numbers from governed SQL on the semantic layer, "
+            "with a chart, the SQL used, and what I assumed."
+        )
+        if measures:
+            reply += " You can ask about " + ", ".join(measures)
+            reply += (", split by month, quarter or year, or by " + ", ".join(splits)) if splits else ""
+            reply += "."
+        reply += " I can also rank, compare periods, check targets, and show what drove a change."
+        if vocab.messages.suggestions:
+            reply += " Try: " + "; ".join(f"“{s}”" for s in vocab.messages.suggestions[:3]) + "."
+        return reply
 
     if re.search(r"\bregions?\b|\bzones?\b|\bterritor", low):
         dims = _region_dimensions(pack)

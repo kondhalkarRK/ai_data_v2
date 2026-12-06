@@ -132,12 +132,20 @@ class Settings(BaseSettings):
     # Interactive NLQ budgets (Chat Window) — tighter than warehouse batch jobs.
     nlq_sql_timeout_seconds: int = Field(default=10, ge=1, le=120)
     nlq_llm_timeout_seconds: int = Field(default=8, ge=1, le=60)
-    nlq_default_result_limit: int = Field(default=20, ge=1, le=200)
+    # Rows shown per chat answer. The query fetches one extra row to report truncation
+    # honestly; ranking questions keep their own Top-N limit.
+    # Fits a two-way split (about 15 brands x 24 months) without cutting the totals off.
+    nlq_default_result_limit: int = Field(default=500, ge=1, le=1000)
     nlq_llm_max_retries: int = Field(default=1, ge=0, le=3)
     # Complex analytics (top-N per group, growth, running totals) when an LLM key is set:
     # llm_first = planner spec -> LLM SQL -> validate -> repair, governed SQL as fallback;
-    # governed_first = governed SQL whenever the semantic compiler has it.
-    nlq_llm_reasoning_mode: Literal["llm_first", "governed_first"] = "llm_first"
+    # governed_first = governed SQL whenever the semantic compiler has it (default: a
+    # governed answer is never replaced by AI-written SQL).
+    nlq_llm_reasoning_mode: Literal["llm_first", "governed_first"] = "governed_first"
+    # Chat SQL compiler (CHAT_ENGINE): v2 (default) = the Analytics Builder compiler, driven by
+    # the semantic pack, with the v1 templates answering only what v2 declines; v1 = templates
+    # only (instant rollback); shadow = v1 answers, v2 compiles alongside and is logged.
+    chat_engine: Literal["v1", "shadow", "v2"] = "v2"
     # Let the LLM rephrase a question into governed vocabulary before asking the user.
     nlq_llm_interpretation: bool = True
     # Entity Catalog refresh in the background at startup (best effort, per industry).
@@ -174,6 +182,12 @@ class Settings(BaseSettings):
     llm_api_key: SecretStr = SecretStr("")
     llm_base_url: str = "https://openai.generative.engine.capgemini.com/v1"
     llm_default_model: str = "openai.gpt-5.1"
+    # TEMPORARY (local testing): ignore the admin-panel LLM choice saved in app_settings and
+    # use LLM_DEFAULT_MODEL from the environment. Leave false in shared environments.
+    llm_ignore_saved_setting: bool = False
+    # TEMPORARY (local testing): false skips the weekly call/token limits for every user.
+    # Usage is still recorded. Keep true in shared environments.
+    llm_quota_enabled: bool = True
     llm_temperature: float = Field(default=0.2, ge=0.0, le=1.5)
     llm_max_completion_tokens: int = Field(default=600, ge=1)
     # Non-NLQ callers; NLQ uses nlq_llm_timeout_seconds.

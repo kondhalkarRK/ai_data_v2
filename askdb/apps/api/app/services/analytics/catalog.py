@@ -344,6 +344,15 @@ ANALYSES: tuple[AnalysisDef, ...] = (
         max_dimensions=2,
     ),
     AnalysisDef(
+        "actual_vs_forecast",
+        "Actual vs Forecast",
+        "Variance",
+        "Actual against the monthly forecast with variance and forecast accuracy.",
+        "Revenue or Units Sold, split by a vehicle or geography field, Month, Quarter or Year.",
+        max_categories=1,
+        max_dimensions=2,
+    ),
+    AnalysisDef(
         "above_average",
         "Above average",
         "Variance",
@@ -359,6 +368,21 @@ _LEGACY_ANALYSIS = {"breakdown": "basic", "variance": "above_average"}
 
 TARGET_DIMENSIONS = frozenset({"make", *TIME_GRAINS})
 TARGET_METRICS = {"revenue": "target_revenue", "units_sold": "target_units"}
+# The forecast is planned per month, car line and sales territory (fact_forecast_monthly).
+FORECAST_METRICS = {"revenue": "forecast_revenue", "units_sold": "forecast_units"}
+FORECAST_DIMENSIONS = frozenset(
+    {"make", "model", "car_type", "engine_type", "region", "state", "city", *TIME_GRAINS}
+)
+
+
+def forecast_filterable(qualified_column: str) -> bool:
+    """Filters on the forecast's own vehicle and territory tables keep the comparison fair."""
+    table = qualified_column.rsplit(".", 2)[-2] if qualified_column.count(".") >= 1 else ""
+    return table in {"dim_carline", "dim_region"}
+
+
+# Variance analyses that need an automotive plan table.
+AUTOMOTIVE_ONLY_ANALYSES = frozenset({"actual_vs_target", "actual_vs_forecast"})
 
 # --- dates ----------------------------------------------------------------------
 
@@ -378,7 +402,17 @@ DATE_PRESETS: tuple[tuple[str, str], ...] = (
     ("last_year", "Last year"),
     ("custom", "Custom range"),
 )
-_DATE_PRESET_IDS = {preset for preset, _ in DATE_PRESETS}
+# Future periods exist only in the forecast, so these apply to Actual vs Forecast alone.
+FORECAST_DATE_PRESETS: tuple[tuple[str, str], ...] = (
+    ("next_3_months", "Next 3 months"),
+    ("next_6_months", "Next 6 months"),
+    ("next_12_months", "Next 12 months"),
+    ("next_quarter", "Next quarter"),
+    # Whole calendar year of the latest data: actuals so far plus the forecast for the rest.
+    ("calendar_year", "This calendar year"),
+)
+_FORECAST_PRESET_IDS = {preset for preset, _ in FORECAST_DATE_PRESETS}
+_DATE_PRESET_IDS = {preset for preset, _ in DATE_PRESETS} | _FORECAST_PRESET_IDS
 # Presets saved by the first builder release.
 LEGACY_DATE_PRESETS: dict[str, str | None] = {
     "last_7": "last_7_days",
@@ -624,7 +658,7 @@ class Catalog:
                     requirement=a.requirement,
                 )
                 for a in ANALYSES
-                if a.id != "actual_vs_target" or self.industry is Industry.AUTOMOTIVE
+                if a.id not in AUTOMOTIVE_ONLY_ANALYSES or self.industry is Industry.AUTOMOTIVE
             ],
             filter_domains=[FilterDomainCapability(id=d.name, label=d.label) for d in self.domains],
             date_presets=[DatePresetCapability(id=i, label=label) for i, label in DATE_PRESETS],
@@ -787,6 +821,21 @@ class Catalog:
                 )
 
         issues.extend(_date_issues(sel.date_preset, spec.date_from, spec.date_to))
+        if sel.date_preset in _FORECAST_PRESET_IDS and sel.analysis.id != "actual_vs_forecast":
+            issues.append(
+                AnalyticsIssue(
+                    code="date_future",
+                    message="Future periods only exist in the forecast.",
+                    fixes=[
+                        AnalyticsFix(
+                            label="Compare with forecast",
+                            action="set_analysis",
+                            value="actual_vs_forecast",
+                        ),
+                        AnalyticsFix(label="Clear date filter", action="clear_date"),
+                    ],
+                )
+            )
 
         if sel.extra_metrics and sel.analysis.id not in {"basic", "trend", "comparison"}:
             issues.append(
@@ -818,6 +867,8 @@ class Catalog:
 
         if analysis.id == "actual_vs_target":
             return self._target_problem(sel, include_filters=include_filters)
+        if analysis.id == "actual_vs_forecast":
+            return self._forecast_problem(sel)
 
         if analysis.time == "required" and not time_dims:
             return AnalyticsIssue(
@@ -999,10 +1050,54 @@ class Catalog:
                     )
         return None
 
+    def _forecast_problem(self, sel: Selection) -> AnalyticsIssue | None:
+        label = "Actual vs Forecast"
+        if self.industry is not Industry.AUTOMOTIVE:
+            return AnalyticsIssue(
+                code="forecast_unavailable", message="Forecasts aren't recorded for insurance data."
+            )
+        metric = sel.metric
+        if metric is None or metric.id not in FORECAST_METRICS:
+            return AnalyticsIssue(
+                code="forecast_metric",
+                message=f"{label} works with Revenue or Units Sold, the two metrics that are forecast.",
+                fixes=[_fix_metric(self, self._metric_by_id[m]) for m in FORECAST_METRICS],
+            )
+        outside = [d for d in sel.dimensions if d.id not in FORECAST_DIMENSIONS]
+        if outside:
+            return AnalyticsIssue(
+                code="forecast_dimension",
+                message="The forecast is planned by vehicle, region and month, so it can't be split by "
+                f"{', '.join(d.label for d in outside)}.",
+                fixes=[
+                    AnalyticsFix(label=f"Remove {d.label}", action="remove_dimension", value=d.id)
+                    for d in outside
+                ],
+            )
+        if len(sel.time_dims) > 1 or len(sel.category_dims) > 1:
+            return AnalyticsIssue(
+                code="too_many_dimensions",
+                message=f"{label} works with one business field and one time grain at most.",
+            )
+        for domain, raw, _values in sel.filters:
+            # The forecast joins vehicle (car line) and territory; nothing else can filter it.
+            if domain is not None and not forecast_filterable(domain.qualified_column):
+                return AnalyticsIssue(
+                    code="forecast_filter",
+                    message=f"The forecast has no {domain.label}, so that filter would compare filtered "
+                    f"sales with an unfiltered forecast. Remove the {domain.label} filter.",
+                    fixes=[
+                        AnalyticsFix(
+                            label=f"Remove {domain.label} filter", action="remove_filter", value=raw
+                        )
+                    ],
+                )
+        return None
+
     def _analysis_options(self, sel: Selection) -> list[AnalyticsOption]:
         options: list[AnalyticsOption] = []
         for analysis in ANALYSES:
-            if analysis.id == "actual_vs_target" and self.industry is not Industry.AUTOMOTIVE:
+            if analysis.id in AUTOMOTIVE_ONLY_ANALYSES and self.industry is not Industry.AUTOMOTIVE:
                 continue
             problem = None
             if sel.metric is not None and sel.metric.supported:

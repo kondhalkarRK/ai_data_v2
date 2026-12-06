@@ -141,11 +141,13 @@ cases:
     prior_turns:
       - message: "Top selling SUV by units"
     message: "Last year?"
+    # Updated 2026-12-05 (Phase 2): "SUV" is one family filter, and "last year" filters a
+    # ranking rather than splitting it by year, so this stays "top SUV models, 2025".
+    # The old expectation [year, car_type] split SUVs by body type and ordered by year.
     expect:
       metric: units
       entity: vehicle
-      dimensions: [year, car_type]
-      time_grain: year
+      dimensions: [model]
   - id: fu-04
     industry: automotive
     label: DATA_FOLLOW_UP
@@ -218,18 +220,31 @@ cases:
     message: "By region"
 
   # ── CLARIFICATION ──
+  # Phase 2 defaults policy (NLQ_CHAT_ENGINE_FOUNDATION_PLAN.md §5.4/5.5): a bare "sales",
+  # "sales trend", "performance" or "top selling car" has a domain default, so the chat
+  # answers and states the assumption instead of asking. cl-01..03 and cl-06 moved to
+  # DATA_QUERY with the default asserted.
   - id: cl-01
     industry: automotive
-    label: CLARIFICATION
+    label: DATA_QUERY
     message: "Show sales"
+    expect:
+      metric: revenue
+      dimensions: [month]
   - id: cl-02
     industry: automotive
-    label: CLARIFICATION
+    label: DATA_QUERY
     message: "Top selling car"
+    expect:
+      metric: units
+      dimensions: [model]
   - id: cl-03
     industry: automotive
-    label: CLARIFICATION
+    label: DATA_QUERY
     message: "Performance"
+    expect:
+      metric: revenue
+      dimensions: [make]
   - id: cl-04
     industry: insurance
     label: CLARIFICATION
@@ -240,8 +255,11 @@ cases:
     message: "Growth"
   - id: cl-06
     industry: automotive
-    label: CLARIFICATION
+    label: DATA_QUERY
     message: "Sales trends"
+    expect:
+      metric: revenue
+      dimensions: [month]
   - id: cl-comp-01
     industry: automotive
     label: DATA_QUERY

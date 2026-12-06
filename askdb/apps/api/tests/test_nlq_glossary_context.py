@@ -6,10 +6,15 @@ from app.core.config import Industry
 from app.services.chat.conversation_context import apply_followup, plan_state
 from app.services.chat.failures import propose_sql_repair
 from app.services.chat.glossary_resolve import apply_glossary
-from app.services.chat.question_understanding import understand_question
+from app.services.chat.question_understanding import ExtractedFilter, understand_question
 from app.services.chat.semantic_context import validate_sql_against_plan
 from app.services.chat.semantic_query_planner import plan_semantic_query
 from app.services.chat.templates import resolve_template
+
+# City names come from the live value list (resolved before the follow-up is applied).
+_MUMBAI = ExtractedFilter(
+    column="automotive.dim_region.city", operator="=", value="Mumbai", label="City = Mumbai"
+)
 
 
 def _pack() -> SimpleNamespace:
@@ -60,7 +65,7 @@ def test_followup_keeps_metric_and_adds_constraints() -> None:
     assert first.plan.metric == "revenue"
     assert "region" in first.plan.dimensions
 
-    mumbai = apply_followup(first.plan, "Only Mumbai")
+    mumbai = apply_followup(first.plan, "Only Mumbai", value_filters=[_MUMBAI])
     assert mumbai.metric == "revenue"
     assert any(item.value == "Mumbai" for item in mumbai.filters)
     assert "region" in mumbai.dimensions
@@ -85,10 +90,11 @@ def test_followup_keeps_metric_and_adds_constraints() -> None:
 
 
 def test_query_plan_trace_includes_formula_and_filters() -> None:
-    planned = plan_semantic_query(Industry.AUTOMOTIVE, "sales in Mumbai", pack=_pack())
+    # City names come from the live value list; "SUV" is a pack value rule, so it plans offline.
+    planned = plan_semantic_query(Industry.AUTOMOTIVE, "SUV sales", pack=_pack())
     trace = planned.trace()
     assert "SUM" in trace["formula"].upper() or "total_sales" in trace["formula"]
-    assert any("Mumbai" in item for item in trace["filters"])
+    assert any("SUV" in item for item in trace["filters"])
 
 
 def test_group_by_validation_rejects_missing_dimension() -> None:
@@ -113,7 +119,7 @@ def test_repair_uses_pack_date_column() -> None:
 
 def test_plan_state_round_trip() -> None:
     plan = understand_question(Industry.AUTOMOTIVE, "revenue by region")
-    restored = apply_followup(plan, "Only Mumbai")
+    restored = apply_followup(plan, "Only Mumbai", value_filters=[_MUMBAI])
     state = plan_state(restored)
     assert state["metric"] == "revenue"
     assert state["filters"]

@@ -39,6 +39,7 @@ AnalyticsAnalysisKind = Literal[
     "yoy_growth",
     "growth_contribution",
     "actual_vs_target",
+    "actual_vs_forecast",
     "above_average",
     # Saved before the redesign: "breakdown" is Standard, "variance" is Above average.
     "breakdown",
@@ -75,6 +76,9 @@ class AnalyticsSpec(ApiModel):
     date_from: str | None = None
     date_to: str | None = None
     rank_method: RankMethod = "rank"
+    # Growth contribution base: the period just before, or the same period a year earlier.
+    # None = same period last year for year-scoped ranges, otherwise the period just before.
+    compare_to: Literal["previous_period", "previous_year"] | None = None
     window: int = Field(default=3, ge=2, le=24, description="Moving-average periods")
 
 

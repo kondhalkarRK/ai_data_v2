@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.exceptions import QuotaExceededError
 from app.models.activity import LlmUsage
 from app.models.user import User, weekly_limits
@@ -87,6 +88,6 @@ async def weekly_usage(
 async def enforce_quota(session: AsyncSession, user: User) -> WeeklyUsage:
     """Raise ``QuotaExceededError`` when the user has no tokens or calls left this week."""
     usage = await weekly_usage(session, user)
-    if usage.exhausted:
+    if usage.exhausted and get_settings().llm_quota_enabled:
         raise QuotaExceededError(details=usage.to_dict())
     return usage

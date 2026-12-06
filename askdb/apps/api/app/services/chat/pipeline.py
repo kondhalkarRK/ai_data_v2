@@ -12,12 +12,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from app.core.config import Industry
+from app.services.chat.chat_vocabulary import load_chat_vocabulary
 from app.services.chat.clarification import Clarification, assess_resolution, plan_suggestions
 from app.services.chat.conversation_context import is_contextual_followup
 from app.services.chat.entity_resolver import Resolution
 from app.services.chat.intents import needs_clarification
-from app.services.chat.question_understanding import QuestionPlan, understand_question
 from app.services.chat.plan_coverage import coverage_gaps, sql_covers_plan_metrics
+from app.services.chat.question_understanding import QuestionPlan, understand_question
 from app.services.chat.semantic_context import validate_sql_against_plan
 from app.services.chat.semantic_query_planner import (
     SemanticQuery,
@@ -73,7 +74,7 @@ def plan_turn(
     turn.resolution = snapshot.resolve(text, pack=pack)
     value_filters = turn.resolution.filters()
     if not turn.resolution.matches and not turn.contextual:
-        message = needs_clarification(text)
+        message = needs_clarification(text, industry)
         if message is not None:
             turn.clarify_reason = "needs_clarification"
             turn.clarification = Clarification(
@@ -97,7 +98,7 @@ def plan_turn(
             plan,
             turn.resolution,
             industry=industry,
-            brands=resolver.canonical_values("make"),
+            brands=resolver.canonical_values(load_chat_vocabulary(industry).lead_column or "make"),
         )
         if gate is not None:
             turn.clarify_reason = "unsupported" if gate.kind == "unsupported" else "unresolved"

@@ -14,10 +14,12 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+import sqlglot
 from sqlalchemy import select
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.sql.elements import TextClause
+from sqlglot import exp
 
 from app.core.config import Industry
 from app.core.exceptions import AuthorizationError
@@ -403,6 +405,13 @@ def apply_region_sql(sql: str, industry: Industry, scope: RegionScope) -> str:
     body = stripped[explain.end() :] if explain else stripped
     body = _canonicalize_quoted_scoped_tables(body)
     rewritten = _rewrite_tables(body, industry, scope)
+    unscoped = unscoped_tables(rewritten, scope)
+    if unscoped:
+        raise RegionAccessDeniedError(
+            "This query reads "
+            + ", ".join(unscoped)
+            + " in a way that can't be limited to your regions. Ask it another way."
+        )
     if explain:
         return f"{explain.group(1)} {rewritten}"
     return rewritten
@@ -424,6 +433,57 @@ def _rewrite_tables(sql: str, industry: Industry, scope: RegionScope) -> str:
         return f"{kind} {wrapped} AS _rls_{counter}"
 
     return _TABLE_RE.sub(repl, sql)
+
+
+_SCOPED_NAMES = frozenset(t.split(".", 1)[1] for t in _SCOPED_TABLES)
+
+
+def unscoped_tables(sql: str, scope: RegionScope) -> list[str]:
+    """Scoped tables the rewrite left unfiltered, found on the parsed SQL.
+
+    The regex rewrite keeps the SQL text intact but only sees ``FROM``/``JOIN``; this check
+    catches what it misses (comma joins, unqualified names). A table counts as scoped only
+    when it is the single source of a subquery whose WHERE filters to the user's zones.
+    SQL that SQLGlot can't parse keeps the regex result.
+    """
+    try:
+        tree = sqlglot.parse_one(sql, read="postgres")
+    except sqlglot.errors.SqlglotError:
+        return []
+    if tree is None:
+        return []
+    cte_names = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+    zones = sorted(scope.zones)
+    missing: list[str] = []
+    for table in tree.find_all(exp.Table):
+        name = table.name.lower()
+        schema = (table.db or "").lower()
+        qualified = f"{schema}.{name}" if schema else name
+        if schema and qualified not in _SCOPED_TABLES:
+            continue
+        if not schema and (name not in _SCOPED_NAMES or name in cte_names):
+            continue
+        if not _inside_zone_filter(table, zones):
+            missing.append(qualified)
+    return list(dict.fromkeys(missing))
+
+
+def _inside_zone_filter(table: exp.Table, zones: list[str]) -> bool:
+    select = table.find_ancestor(exp.Select)
+    if select is None or select.args.get("joins"):
+        return False
+    source = select.args.get("from") or select.args.get("from_")
+    if source is None or source.this is not table:
+        return False
+    where = select.args.get("where")
+    if where is None:
+        return False
+    for node in where.find_all(exp.In):
+        values = node.expressions
+        literal = bool(values) and all(isinstance(v, exp.Literal) and v.is_string for v in values)
+        if literal and sorted(v.this for v in values) == zones:
+            return True
+    return False
 
 
 def _region_id_predicate(table: str, industry: Industry, scope: RegionScope) -> str:

@@ -5,15 +5,16 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "next/navigation";
 
 import type { ActionKey } from "@/components/chat/action-toolbar";
-import { applyChatSseEvent } from "@/components/chat/sse";
+import { applyChatSseEvent, consumeSseBuffer } from "@/components/chat/sse";
 import type { ChatMessage } from "@/components/chat/types";
 import { myUsageKey, quotaMessage } from "@/hooks/use-my-usage";
 import { useActiveIndustry, useSession } from "@/hooks/use-session";
 import { API_BASE_URL, ApiError, apiClient } from "@/lib/api-client";
 
 /**
- * Shared Chat flow for Classic and New. The existing ask-sync endpoint and SSE event
- * contract keep routing, scope, SQL, RBAC, quotas and memory in the same backend.
+ * Shared Chat flow for Classic and New. The streamed /chat/ask endpoint (proxied by the
+ * Node route in app/api/v1/chat/ask so hosts don't buffer it) and its SSE event contract
+ * keep routing, scope, SQL, RBAC, quotas and memory in the same backend.
  */
 export function useChatAsk() {
   const industry = useActiveIndustry();
@@ -102,31 +103,52 @@ export function useChatAsk() {
       const controller = new AbortController();
       abortRef.current = controller;
       historyIdRef.current = null;
-      try {
-        const sync = await apiClient.post<{
-          events: Array<{ event: string; data: Record<string, unknown> }>;
-        }>("/api/v1/chat/ask-sync", { question, conversationId, webRetrieval, useDocuments }, { industry, signal: controller.signal });
-        for (const frame of sync.events ?? []) {
-          const data = frame.data ?? {};
-          if (frame.event === "stage" && data.historyId) historyIdRef.current = String(data.historyId);
-          if (frame.event === "done" && data.conversationId) {
-            const nextId = String(data.conversationId);
-            if (!conversationId) setDrafts(previous => ({ ...previous, [nextId]: previous.new ?? "", new: "" }));
-            setConversationId(nextId);
-            try { window.sessionStorage.setItem(storageKey, String(data.conversationId)); } catch { /* Storage optional. */ }
-          }
-          patchAssistant(assistantId, (m) => applyChatSseEvent(m, frame.event, data));
+      const apply = (frame: { event: string; data: Record<string, unknown> }) => {
+        const data = frame.data ?? {};
+        if (frame.event === "stage" && data.historyId) historyIdRef.current = String(data.historyId);
+        if (frame.event === "done" && data.conversationId) {
+          const nextId = String(data.conversationId);
+          if (!conversationId) setDrafts(previous => ({ ...previous, [nextId]: previous.new ?? "", new: "" }));
+          setConversationId(nextId);
+          try { window.sessionStorage.setItem(storageKey, nextId); } catch { /* Storage optional. */ }
         }
+        patchAssistant(assistantId, (m) => applyChatSseEvent(m, frame.event, data));
+      };
+      try {
+        // Stream the answer: progress, table, chart and text paint as they arrive, and the
+        // history id comes first, so Cancel can stop the question mid-flight.
+        const response = await apiClient.stream(
+          "/api/v1/chat/ask",
+          { question, conversationId, webRetrieval, useDocuments },
+          { industry, signal: controller.signal },
+        );
+        if (!response.body) throw new Error("The answer stream did not open.");
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const { frames, rest } = consumeSseBuffer(buffer);
+          buffer = rest;
+          frames.forEach(apply);
+        }
+        consumeSseBuffer(`${buffer}${decoder.decode()}\n\n`).frames.forEach(apply);
       } catch (error) {
         if ((error as Error).name === "AbortError") {
           patchAssistant(assistantId, (m) => ({ ...m, cancelled: true, narrative: "Cancelled." }));
         } else if (error instanceof ApiError && error.code === "quota_exceeded") {
           patchAssistant(assistantId, (m) => ({ ...m, quotaNotice: quotaMessage(error.details) }));
         } else {
-          patchAssistant(assistantId, (m) => ({
-            ...m,
-            error: "The answer service did not respond in time.",
-          }));
+          // Say what went wrong: the API's own message (with its request id) or a lost connection.
+          const message =
+            error instanceof ApiError
+              ? error.code === "network_error"
+                ? "Cannot reach the answer service. Check that the API is running, then ask again."
+                : `${error.message}${error.requestId && error.requestId !== "-" ? ` (ref ${error.requestId})` : ""}`
+              : "The connection dropped before the answer finished. Ask again.";
+          patchAssistant(assistantId, (m) => ({ ...m, error: message }));
         }
       } finally {
         setBusy(false);
@@ -183,7 +205,13 @@ export function useChatAsk() {
         flash("CSV downloaded");
       } else if (key === "save") {
         const title = (message.narrative || "Saved insight").slice(0, 80);
-        const lastUser = [...messages].reverse().find((m) => m.role === "user")?.question ?? title;
+        // Save the question this answer belongs to, not the newest question in the chat.
+        const answerIndex = messages.findIndex((m) => m.id === message.id);
+        const asked = messages
+          .slice(0, answerIndex >= 0 ? answerIndex : messages.length)
+          .reverse()
+          .find((m) => m.role === "user")?.question;
+        const lastUser = asked ?? title;
         try {
           await apiClient.post("/api/v1/questions", {
             title,
