@@ -197,6 +197,18 @@ def _ai_plan_wanted(mode: str, turn: TurnPlan, rules_answer: bool) -> bool:
     return mode == "rescue" and not rules_answer
 
 
+def _ai_paused_note(resets: str) -> str:
+    """Told with every data answer while the user's weekly AI allowance is used up."""
+    try:
+        when = datetime.fromisoformat(resets).strftime("%d %b")
+    except ValueError:
+        when = resets
+    return (
+        "Your weekly AI allowance is used up, so this was answered from the governed rules "
+        f"without the AI; unusual wording may need rephrasing until it resets on {when}."
+    )
+
+
 def _force_clarification(turn: TurnPlan, message: str) -> TurnPlan:
     """Ask instead of guessing; keeps any options the planner already offered."""
     options = list(turn.clarification.options) if turn.clarification else []
@@ -325,7 +337,11 @@ class ChatService:
         industry: Industry,
         semantic_service: SemanticService | None = None,
         region_scope: RegionScope | None = None,
+        ai_paused_until: str | None = None,
     ) -> None:
+        # Set when the user's weekly AI quota is used up: the request runs with the AI paused
+        # (``services.llm.pause_ai``), answers come from the governed rules, and say so.
+        self._ai_paused_until = ai_paused_until
         self._app = app_session
         self._analytics = analytics
         self._settings = settings
@@ -1727,6 +1743,8 @@ class ChatService:
                 else planned.title
             )
             yield _sse("stage", {"stage": "template", "title": title})
+        if self._ai_paused_until:
+            notes.append(_ai_paused_note(self._ai_paused_until))
         narrative += " ".join(notes)
 
         if scenario is not None:
@@ -2127,6 +2145,7 @@ class ChatService:
             "engine": engine_used,
             "verified": bool(verified),
             "readAs": reinterpreted,
+            "aiPaused": bool(self._ai_paused_until),
             "aiPlan": (
                 {"mode": ai_mode, "cached": True}
                 if ai_cached_plan
@@ -2167,7 +2186,13 @@ class ChatService:
             )[:5]
         yield _sse("followups", {"items": followups})
 
-        if not documents_allowed and sql_text and path != "fallback" and not turn.contextual:
+        if (
+            not documents_allowed
+            and sql_text
+            and path != "fallback"
+            and not turn.contextual
+            and not self._ai_paused_until  # its text carries the "allowance used up" note
+        ):
             QUERY_CACHE.put(
                 industry=self._industry.value,
                 question=question,

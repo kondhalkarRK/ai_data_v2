@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
 import httpx
@@ -334,7 +336,30 @@ async def complete_text(
 
 
 def llm_configured(settings: Settings) -> bool:
+    if _AI_PAUSED.get():
+        return False  # this request may not use the AI (weekly quota used up)
     return endpoint(settings, active_llm(settings).provider) is not None
+
+
+# Per request, not global: set by the chat route when the user's weekly AI quota is used up.
+# Every AI call goes through llm_configured / complete_text, and every caller already has a
+# no-AI path (rules, templates), so the request is answered without the AI instead of refused.
+# Tasks started during the request (the shadow AI plan) inherit it.
+_AI_PAUSED: ContextVar[bool] = ContextVar("ai_paused", default=False)
+
+
+def pause_ai() -> Token[bool]:
+    return _AI_PAUSED.set(True)
+
+
+def resume_ai(token: Token[bool]) -> None:
+    # Closed from another context (client disconnect): nothing to undo there.
+    with contextlib.suppress(ValueError):
+        _AI_PAUSED.reset(token)
+
+
+def ai_paused() -> bool:
+    return _AI_PAUSED.get()
 
 
 def circuit_stats() -> dict[str, object]:

@@ -756,9 +756,12 @@ Hatchback), the same definition the golden set already uses for "SUV". Tests: 21
 
 **Open before primary can be switched on:** one full golden + hold-out run in primary after the
 weekly AI quota resets (14 Dec) or is raised, which must give golden 60/60 and hold-out ≥ 35/38.
-Also found: when the weekly AI quota is used up, the chat route refuses every question (even
-"hi") instead of answering with the rules. That contradicts the "Quota" line of the fallback
-plan below and must be fixed before `rescue` or `primary` is switched on.
+Also found, and fixed the same day: when the weekly AI quota was used up, the chat route
+refused every question (even "hi") with `quota_exceeded`. Now the request runs with the AI
+paused (`services.llm.pause_ai`, request-scoped, see the "Quota" line below). Verified live
+with a used-up quota: "hi" got the greeting, "revenue by make in 2025" was answered with the
+note, the misspelt Safari question asked "Did you mean Safari?", and no AI provider call was
+made. Tests: `tests/unit/test_chat_ai_paused.py`.
 
 #### Fallback plan
 - **Per question.** AI timeout, quota exhausted, invalid JSON after one retry, or failed checks →
@@ -769,8 +772,12 @@ plan below and must be fixed before `rescue` or `primary` is switched on.
 - **Whole feature.** Set `CHAT_AI_PLAN=off` and restart: back to today's behaviour, no deploy,
   no data change. Phase 8 adds no tables, migrations or shared-compiler changes, so nothing has
   to be rolled back in the database.
-- **Quota.** When the AI quota is exhausted, the chat behaves as `off` automatically, and the
-  quality report shows it.
+- **Quota.** When a user's weekly AI quota is used up, their chat requests run with the AI
+  paused: every AI step falls back to its no-AI path (rules for data, templates for small
+  talk). Data answers say so and when the allowance resets. History records `aiPaused`, and
+  these answers are not stored in the answer cache. Earlier cached answers are still served.
+  Each question still writes one `llm_usage` row, which counts toward the weekly call limit
+  (existing governance; unchanged here).
 - **Code.** Each stage is a separate commit on top of a known-good commit (golden 60/60), so any
   stage can be reverted alone.
 

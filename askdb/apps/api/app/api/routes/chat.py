@@ -27,7 +27,7 @@ from app.api.deps import (
     get_semantic_service,
 )
 from app.core.config import Industry, Settings
-from app.core.exceptions import AuthorizationError, NotFoundError, NqlError
+from app.core.exceptions import AuthorizationError, NotFoundError, NqlError, QuotaExceededError
 from app.models import ChatRating, Conversation, QueryHistory
 from app.models.enums import Role
 from app.models.user import User
@@ -51,7 +51,7 @@ from app.services.governance import (
     record_question_usage,
     sync_llm_config,
 )
-from app.services.llm import circuit_stats, model_catalog
+from app.services.llm import circuit_stats, model_catalog, pause_ai, resume_ai
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
@@ -67,9 +67,20 @@ class AskRequest(ApiModel):
     web_retrieval: bool = False
 
 
-async def _prepare_question(session: AsyncSession, settings: Settings, user: User) -> None:
+async def _prepare_question(session: AsyncSession, settings: Settings, user: User) -> str | None:
+    """Sync the AI settings and check the weekly AI quota.
+
+    A used-up quota does not refuse the question: it is answered without the AI (governed
+    rules, templates), and the answer says so. Returns when the allowance resets, or None.
+    """
     await sync_llm_config(session, settings)
-    await enforce_quota(session, user)
+    try:
+        await enforce_quota(session, user)
+    except QuotaExceededError as exc:
+        resets = str((exc.details or {}).get("resetsAt") or "")
+        logger.info("chat_ai_paused user=%s reason=weekly_quota resets=%s", user.id, resets)
+        return resets or "next week"
+    return None
 
 
 async def _record_question(
@@ -160,7 +171,7 @@ async def chat_ask(
     analytics: OptionalAnalyticsConnection,
     semantic_service: Annotated[SemanticService, Depends(get_semantic_service)],
 ) -> StreamingResponse:
-    await _prepare_question(session, settings, user)
+    ai_paused_until = await _prepare_question(session, settings, user)
     service = ChatService(
         app_session=session,
         analytics=analytics,
@@ -168,11 +179,14 @@ async def chat_ask(
         user=user,
         industry=industry,
         semantic_service=semantic_service,
+        ai_paused_until=ai_paused_until,
     )
     started = time.perf_counter()
 
     async def event_stream() -> AsyncIterator[bytes]:
         frames: list[str] = []
+        # Set here, in the task that runs the answer (the route's own context has ended).
+        paused = pause_ai() if ai_paused_until else None
         try:
             async for frame in service.ask_stream(
                 body.question,
@@ -196,6 +210,8 @@ async def chat_ask(
                 frames.append(frame)
                 yield frame.encode("utf-8")
         finally:
+            if paused is not None:
+                resume_ai(paused)
             await _save_response(session, service, user, frames)
             await _record_question(
                 session,
@@ -248,7 +264,7 @@ async def chat_ask_sync(
     semantic_service: Annotated[SemanticService, Depends(get_semantic_service)],
 ) -> dict[str, Any]:
     """One JSON response for hosts (Vercel) that buffer SSE and never paint tokens."""
-    await _prepare_question(session, settings, user)
+    ai_paused_until = await _prepare_question(session, settings, user)
     service = ChatService(
         app_session=session,
         analytics=analytics,
@@ -256,9 +272,11 @@ async def chat_ask_sync(
         user=user,
         industry=industry,
         semantic_service=semantic_service,
+        ai_paused_until=ai_paused_until,
     )
     started = time.perf_counter()
     frames: list[str] = []
+    paused = pause_ai() if ai_paused_until else None
     try:
         async for frame in service.ask_stream(
             body.question,
@@ -279,6 +297,8 @@ async def chat_ask_sync(
         logger.exception("chat_ask_sync failed unexpectedly")
         frames.extend(recovery_frames(industry))
     finally:
+        if paused is not None:
+            resume_ai(paused)
         await _save_response(session, service, user, frames)
         await _record_question(
             session,
