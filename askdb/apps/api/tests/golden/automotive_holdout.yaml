@@ -273,7 +273,7 @@ cases:
     truth: >-
       SELECT v.make, SUM(f.order_qty) FROM automotive.fact_sales f
       JOIN automotive.dim_carline v ON v.carline_id = f.carline_id
-      WHERE v.car_type = 'Hatchback'
+      WHERE v.car_type IN ('Hatchback', 'Premium Hatchback')  -- the pack's "hatchback" family
         AND f.sales_date >= DATE '2024-01-01' AND f.sales_date < DATE '2025-01-01'
       GROUP BY 1
 

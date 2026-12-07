@@ -28,10 +28,22 @@ from app.core.config import Industry, Settings
 from app.services.analytics.catalog import Catalog
 from app.services.chat.chat_vocabulary import load_chat_vocabulary, normalize
 from app.services.chat.clarification import Clarification, assess_resolution, interpretation
-from app.services.chat.conversation_context import plan_state, state_to_plan
+from app.services.chat.conversation_context import _METRIC_WORDS as _NAMED_MEASURE
+from app.services.chat.conversation_context import (
+    _REFERENCE,
+    _dimension_column,
+    plan_state,
+    state_to_plan,
+)
 from app.services.chat.engine_v2 import compile_v2
 from app.services.chat.entity_resolver import _STOPWORDS, Resolution, UnresolvedTerm
-from app.services.chat.question_understanding import MetricKind, QuestionPlan
+from app.services.chat.question_understanding import (
+    _LAST_YEAR_PHRASE,
+    _THIS_YEAR,
+    MetricKind,
+    QuestionPlan,
+)
+from app.services.chat.semantic_query_planner import _METRIC_WORDS as _PLANNER_METRIC_WORDS
 from app.services.chat.time_periods import FISCAL_YEAR_START_MONTH, Period, parse_period
 from app.services.chat.value_dictionary import BusinessValue, ValueDictionarySnapshot
 from app.services.llm import complete_text
@@ -77,6 +89,34 @@ _RELATIVE_LABELS = {
 }
 _TIME_DIMS = {"month", "quarter", "year"}
 _YEAR = re.compile(r"\b(20\d\d)\b")
+# A period ("last 6 months", "this year") is not a request to split by time; these are cut
+# before looking for words that do ask for a time split ("by month", "monthly", "trend").
+_PERIOD_PHRASE = re.compile(
+    r"\b(?:last|past|previous|prior|next|this|current|same|those|these|the)\s+"
+    r"(?:\d+\s+|few\s+|couple\s+of\s+)?(?:months?|quarters?|years?|weeks?|days?)\b"
+    r"|\b(?:months?|quarters?|years?)\s+to\s+date\b",
+    re.I,
+)
+_TIME_SPLIT = re.compile(
+    r"\b(?:months?|monthly|quarters?|quarterly|years?|yearly|annual(?:ly)?|trends?|trending|"
+    r"over\s+time|mom|qoq|yoy|month[-\s]on[-\s]month|year[-\s]on[-\s]year|seasonal(?:ity)?|"
+    r"running|cumulative|moving|rolling)\b",
+    re.I,
+)
+_NUMBER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "fifteen": 15, "twenty": 20, "fifty": 50, "hundred": 100,
+}
+_COUNT = re.compile(
+    r"\b(?:top|bottom|first|last|best|worst|lowest|highest|least|which)\s+(\d{1,3}|"
+    + "|".join(_NUMBER_WORDS)
+    + r")\b|\b(\d{1,3}|"
+    + "|".join(_NUMBER_WORDS)
+    + r")\s+(?:best|worst|top|bottom|biggest|largest|smallest|highest|lowest)\b",
+    re.I,
+)
+_DEFAULT_LIMIT = 10  # the rules' ranking size when the user names none
+_SECOND_MEASURE = _PLANNER_METRIC_WORDS
 _JSON = re.compile(r"\{[\s\S]*\}")
 _MAX_VALUES = 40
 _SNAP_RATIO = 0.8
@@ -388,6 +428,24 @@ def _snap(
     return None
 
 
+def _families(resolution: Resolution | None) -> dict[tuple[str, str], tuple[str, tuple[str, ...]]]:
+    """(domain, value) -> (word, all values) for words the value list reads as several values
+    of one field ("suv" -> SUV, Compact SUV, Mid SUV, Premium SUV)."""
+    by_word: dict[tuple[str, str], list[str]] = {}
+    for match in getattr(resolution, "matches", None) or []:
+        if match.method not in {"exact", "synonym", "alias"}:
+            continue
+        values = by_word.setdefault((normalize(match.text), match.entry.domain), [])
+        if match.entry.canonical not in values:
+            values.append(match.entry.canonical)
+    out: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
+    for (word, domain), values in by_word.items():
+        if len(values) > 1:
+            for value in values:
+                out[(domain, normalize(value))] = (word, tuple(values))
+    return out
+
+
 def _covers(word: str, value: str) -> bool:
     """Does a planned value account for a word the user typed ("safri" -> "safari")?"""
     parts = value.split()
@@ -413,9 +471,20 @@ def _period(
     out: AiPeriod, question: str, previous: dict[str, Any] | None, data_as_of: date | None
 ) -> tuple[Period | None, str | None]:
     """The AI's period as a Period, or an error. The deterministic parser wins when it finds one."""
+    named_years = {int(y) for y in _YEAR.findall(question)}
     parsed = parse_period(question, today=data_as_of)
-    if parsed is not None:
+    # The parser wins, unless the question names more years than its period covers
+    # ("jan to mar 2025 vs jan to mar 2024": the same months in two years).
+    if parsed is not None and not (
+        len(named_years) >= 2 and len(named_years - set(parsed.years)) >= 1 and not parsed.years
+        and out.type == "years"
+    ):
         return parsed, None
+    # The rules' relative-year words ("this year" = year to date from the latest data date).
+    if _THIS_YEAR.search(question) and not _YEAR.search(question):
+        return Period("this year", relative="ytd"), None
+    if _LAST_YEAR_PHRASE.search(question) and not _YEAR.search(question):
+        return Period("last year", relative="last_year"), None
     allowed_years = {int(y) for y in _YEAR.findall(question)}
     if previous:
         prior = Period.from_state(previous.get("period"))
@@ -487,8 +556,14 @@ def build_plan(
     resolution: Resolution | None,
     previous: dict[str, Any] | None,
     data_as_of: date | None,
+    rules_metric: str | None = None,
 ) -> _Build:
-    """Check every part of the AI's plan and build the QuestionPlan; errors go back to the AI."""
+    """Check every part of the AI's plan and build the QuestionPlan; errors go back to the AI.
+
+    Besides rejecting what is wrong, it applies the pack's reading conventions the rules use,
+    so both paths read the pack alike: value families, the default measure and ranking size,
+    time splits only when asked, carried filters, and "these" = the previous answer's rows.
+    """
     result = _Build()
     errors = result.errors
     vocab = plan_vocabulary(catalog)
@@ -506,6 +581,7 @@ def build_plan(
         elif dim.id not in dimensions:
             dimensions.append(dim.id)
 
+    families = _families(resolution)
     filters: dict[str, dict[str, Any]] = {}
     for item in out.filters:
         if item.exclude:
@@ -522,10 +598,29 @@ def build_plan(
             dom, value = snapped
             entry = filters.setdefault(
                 dom.qualified_column,
-                {"column": dom.qualified_column, "name": dom.name, "domain": dom, "values": []},
+                {"column": dom.qualified_column, "name": dom.name, "values": [], "named": set()},
             )
-            if value not in entry["values"]:
-                entry["values"].append(value)
+            # A word the value list reads as a family ("suv" -> SUV, Compact SUV, Mid SUV,
+            # Premium SUV) means the whole family, exactly as the rules read it.
+            family = families.get((dom.name, normalize(value)))
+            entry["named"].add(family[0] if family else normalize(value))
+            for member in family[1] if family else (value,):
+                if member not in entry["values"]:
+                    entry["values"].append(member)
+
+    # "for these dealers" / "those models": the rows the previous answer showed.
+    reference = previous if (previous and out.uses_previous and _REFERENCE.search(question)) else None
+    if reference and reference.get("resultDimension") and reference.get("resultValues"):
+        found = _dimension_column(industry, str(reference["resultDimension"]))
+        if found is not None and found[0] not in filters:
+            dom = next((d for d in catalog.domains if d.qualified_column == found[0]), None)
+            values = [str(v) for v in reference["resultValues"]]
+            filters[found[0]] = {
+                "column": found[0],
+                "name": getattr(dom, "name", found[1]),
+                "values": values,
+                "named": {"previous answer"},
+            }
     # Words the AI itself lists as unmatched count only when the value list could not place
     # them either and no planned value covers them: the AI also lists plain typos ("revnue",
     # "comprasion") or names it did map ("safri" -> Safari), which must not trigger a question.
@@ -547,6 +642,91 @@ def build_plan(
     if analysis not in _ANALYSES:
         errors.append(f"analysis '{out.analysis}' is not one of: {', '.join(_ANALYSES)}")
         analysis = "basic"
+    carried = previous if (previous and out.uses_previous) else None
+
+    # The measure: when the question names none, the pack's default reading decides (the
+    # rules apply it: "top models" = units sold), or the previous question's for follow-ups.
+    if not _NAMED_MEASURE.search(question) and not _SECOND_MEASURE.search(question):
+        fallback = (carried or {}).get("metric") or rules_metric
+        if fallback and fallback in vocab.metrics and fallback != metric:
+            metric = fallback
+
+    # A carried filter keeps its full value list ("what about units?" after "only SUVs").
+    if carried:
+        for f in carried.get("filters") or []:
+            entry = filters.get(str(f.get("column")))
+            before = [str(v) for v in (f.get("values") or [f.get("value")]) if v]
+            if entry and set(entry["values"]) < set(before):
+                entry["values"] = before
+
+    # Time splits only when asked: "last 6 months" is a period, "by month" / "trend" a split.
+    asked_time = bool(_TIME_SPLIT.search(_PERIOD_PHRASE.sub(" ", question)))
+    kept_time = set((carried or {}).get("dimensions") or []) & _TIME_DIMS
+    multi_year = period is not None and len(period.years) >= 2
+    for dim in [d for d in dimensions if d in _TIME_DIMS]:
+        if not (asked_time or dim in kept_time or (multi_year and dim == "year")):
+            dimensions.remove(dim)
+    if analysis == "trend" and not asked_time and not kept_time:
+        analysis = "basic"
+
+    split_for = {
+        getattr(catalog.domain_for_dimension(d.id), "qualified_column", None): d.id
+        for d in catalog.dimensions
+    }
+    # Several values the user named ("Tata and Kia", "add Kia") are compared side by side;
+    # one family word ("SUVs") is one filter, and values carried from the previous question
+    # already shaped its answer: only values named now can add a split.
+    if analysis not in {"top_n_per_group", "divergence"}:
+        for f in filters.values():
+            before = {
+                normalize(str(v))
+                for c in (carried or {}).get("filters") or []
+                if c.get("column") == f["column"]
+                for v in (c.get("values") or [c.get("value")])
+                if v
+            }
+            new = {n for n in f["named"] if n not in before}
+            carried_too = bool(before & {normalize(v) for v in f["values"]})
+            dim = split_for.get(f["column"])
+            if len(new) + carried_too >= 2 and dim and dim not in dimensions:
+                dimensions.append(dim)
+
+    # A follow-up that only changes the time split ("by quarter") or the scope keeps the
+    # previous breakdown; one naming a new split ("by dealer") or drilling into one row
+    # ("break West down") replaces it.
+    if carried:
+        before_cats = [d for d in carried.get("dimensions") or [] if d not in _TIME_DIMS]
+        now_cats = [d for d in dimensions if d not in _TIME_DIMS]
+        if set(now_cats) <= set(before_cats):
+            drilled = {
+                split_for.get(f["column"]) for f in filters.values() if len(f["values"]) == 1
+            }
+            for dim in before_cats:
+                if dim not in dimensions and dim not in drilled:
+                    dimensions.insert(before_cats.index(dim), dim)
+
+    # Growth: "which X grew / declined the most" ranks X by its change; period growth needs
+    # a time split; the same months in several years are already the comparison.
+    has_time = any(d in _TIME_DIMS for d in dimensions)
+    if analysis == "period_growth" and multi_year:
+        analysis = "basic"
+    elif analysis == "period_growth" and not has_time and any(
+        d not in _TIME_DIMS for d in dimensions
+    ):
+        analysis = "growth_ranking"
+
+    # Ranking size: only a number the user gave (or the previous question's); else the default.
+    limit = _DEFAULT_LIMIT
+    count = _COUNT.search(question)
+    if count:
+        word = (count.group(1) or count.group(2)).lower()
+        limit = int(word) if word.isdigit() else _NUMBER_WORDS.get(word, _DEFAULT_LIMIT)
+    elif carried and carried.get("limit"):
+        limit = int(carried["limit"])
+    reference_rows = next(
+        (len(f["values"]) for f in filters.values() if "previous answer" in f["named"]), 0
+    )
+    limit = max(limit, reference_rows)
     categories = [d for d in dimensions if d not in _TIME_DIMS]
     partition: list[str] = []
     if analysis == "top_n_per_group":
@@ -590,6 +770,8 @@ def build_plan(
             )
     for term in getattr(resolution, "unresolved", None) or []:
         word = normalize(term.text)
+        if word in _NUMBER_WORDS:
+            continue  # "which five models": a count, read into the limit
         covered = word in unmatched_norm or any(_covers(word, value) for value in planned_values)
         if not covered:
             errors.append(
@@ -626,7 +808,7 @@ def build_plan(
         "analysis": plan_analysis,
         "yearFilter": None,
         "period": period.to_state() if period else None,
-        "limit": max(1, min(int(out.limit or 10), 100)),
+        "limit": max(1, min(limit, 100)),
         "orderDirection": out.order,
         "partitionBy": partition,
         "aggregation": "sum",
@@ -744,6 +926,14 @@ def _system_prompt(
         "X drop' / 'what drove X' (split by the likely driver; order asc for declines); "
         "running_total; moving_average (window_months); contribution = share of the total; "
         "above_average; divergence = one metric up while another is down (moves, one dimension).\n"
+        "- 'Which X grew / declined the most <period>' = growth_ranking split by X with that "
+        "period; the previous period of the same length is compared automatically.\n"
+        "- Add a time dimension only when the user asks for a split over time ('by month', "
+        "'monthly', 'trend'); 'last 6 months' or 'in 2025' is only the period.\n"
+        "- limit only when the user gives a number ('top 5'); 'best' / 'worst' alone means "
+        "the ranked list (leave limit null).\n"
+        "- A word that names a group of values (e.g. a body style) means every value of that "
+        "group listed under 'Values that may match'.\n"
         f"- Business words: {hints.synonyms or 'none'}.\n"
         f"- When no measure is named, use '{_default_metric(industry, vocab)}' unless an example "
         "below reads it differently.\n"
@@ -775,6 +965,7 @@ async def plan_with_ai(
     data_as_of: str | None = None,
     example_state: Any = None,
     model_override: str | None = None,
+    rules_metric: str | None = None,
 ) -> AiPlanOutcome:
     """One AI call (plus at most one retry with the errors) -> a checked, compilable plan."""
     started = time.perf_counter()
@@ -833,6 +1024,7 @@ async def plan_with_ai(
             resolution=resolution,
             previous=previous if outcome.contextual else None,
             data_as_of=as_of,
+            rules_metric=rules_metric,
         )
         if not built.errors and built.unmatched:
             clar = _unmatched_clarification(
@@ -869,6 +1061,15 @@ async def plan_with_ai(
         outcome.error,
     )
     return outcome
+
+
+def pack_default_reading(industry: Industry, question: str) -> bool:
+    """A bare ask the pack answers with a fixed reading ("sales" -> revenue trend by month).
+
+    Like verified questions, these stay with the rules: the pack already says what they mean.
+    """
+    ask = re.sub(r"\s+", " ", (question or "").strip().lower()).strip(" ?!.")
+    return any(r.matches(ask) for r in load_chat_vocabulary(industry).default_readings or ())
 
 
 def _unmatched_clarification(

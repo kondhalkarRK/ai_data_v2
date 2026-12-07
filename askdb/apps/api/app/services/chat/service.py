@@ -30,7 +30,12 @@ from app.rag.generation import grounded_document_reply
 from app.semantic.service import SemanticService
 from app.services.analytics.catalog import Catalog
 from app.services.catalog import EntityCatalogService
-from app.services.chat.ai_plan import AiPlanOutcome, plan_with_ai, same_reading
+from app.services.chat.ai_plan import (
+    AiPlanOutcome,
+    pack_default_reading,
+    plan_with_ai,
+    same_reading,
+)
 from app.services.chat.chat_vocabulary import (
     all_vocabularies,
     load_chat_vocabulary,
@@ -1092,6 +1097,7 @@ class ChatService:
             and semantic_pack is not None
             and surprise_sql is None
             and not verified
+            and not pack_default_reading(self._industry, question)
             and not rule_route_interrupts_analytical_context(question, self._industry)
         ):
             ai_catalog = Catalog(self._industry, semantic_pack)
@@ -1109,8 +1115,13 @@ class ChatService:
                 "previous": ai_previous,
                 "example_state": self._example_state(value_dictionary, semantic_pack),
                 "model_override": model_override,
+                "rules_metric": (
+                    ((turn.planned.understood if turn.planned else None) or turn.plan).metric
+                    if turn.plan is not None
+                    else None
+                ),
             }
-            rules_answer = _rules_answer(turn, ai_catalog, self._settings.chat_engine)
+            rules_answer =_rules_answer(turn, ai_catalog, self._settings.chat_engine)
             if ai_mode == "shadow":
                 rules_plan = (
                     (turn.planned.understood if turn.planned else None) or turn.plan

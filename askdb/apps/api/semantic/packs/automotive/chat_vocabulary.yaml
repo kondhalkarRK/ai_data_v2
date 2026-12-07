@@ -173,7 +173,10 @@ llm:
   metrics: revenue, units sold, orders, average selling price, market share, growth, running total, moving average
   dimensions: month, quarter, year, brand, model, car type, fuel type, colour, city, state, region, dealer, salesperson
   value_keys: [make, car_type, engine_type, state_code, city]
-  synonyms: turnover or money made = revenue, zone = region, showroom = dealer, kias = Kia, electric ones = fuel type Electric
+  synonyms: >-
+    turnover or money made = revenue, zone = region, showroom = dealer, kias = Kia,
+    electric ones = fuel type Electric, selling / sold / cars sold / best selling = units sold,
+    top or best models, cars or salespeople with no measure named = units sold
   examples:
     - {ask: turnover per zone, question: revenue by region}
     - {ask: how much did we make from kias in 2025, question: Kia revenue in 2025}

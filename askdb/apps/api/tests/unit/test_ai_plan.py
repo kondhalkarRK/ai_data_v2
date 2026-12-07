@@ -48,7 +48,13 @@ def _column(catalog: Catalog, name: str) -> str:
 @pytest.fixture(scope="module")
 def snapshot(catalog: Catalog, pack: Any) -> Any:
     model, make, city = (_column(catalog, n) for n in ("Model", "Make", "City"))
+    car_type = _column(catalog, "Car Type")
     rows = [
+        (car_type, "SUV", 500),
+        (car_type, "Compact SUV", 500),
+        (car_type, "Mid SUV", 500),
+        (car_type, "Premium SUV", 300),
+        (car_type, "Sedan", 400),
         (model, "XUV700", 900),
         (model, "Safari", 700),
         (model, "Punch", 800),
@@ -71,6 +77,7 @@ def _build(out: dict[str, Any], question: str, catalog: Catalog, snapshot: Any, 
         resolution=kw.get("resolution", snapshot.resolve(question)),
         previous=kw.get("previous"),
         data_as_of=kw.get("data_as_of", date(2026, 6, 30)),
+        rules_metric=kw.get("rules_metric"),
     )
 
 
@@ -142,6 +149,178 @@ def test_typos_the_ai_lists_as_unmatched_do_not_trigger_a_question(
         snapshot,
     )
     assert built.errors == [] and built.unmatched == []
+
+
+def test_family_word_means_every_value_of_the_family(catalog: Catalog, snapshot: Any) -> None:
+    question = "SUV units sold by make last 12 months"
+    built = _build(
+        {
+            "metric": "units",
+            "dimensions": ["make"],
+            "filters": [{"field": "Car Type", "values": ["SUV"]}],
+            "period": {"type": "relative", "relative": "last_n_months", "count": 12},
+        },
+        question,
+        catalog,
+        snapshot,
+    )
+    assert built.errors == [], built.errors
+    (only,) = built.plan.filters
+    assert set(only.values) == {"SUV", "Compact SUV", "Mid SUV", "Premium SUV"}
+    assert built.plan.dimensions == ["make"]  # one family word is not a comparison split
+
+
+def test_ranking_size_only_from_the_question(catalog: Catalog, snapshot: Any) -> None:
+    out = {"metric": "units", "dimensions": ["model"], "analysis": "ranking", "limit": 1}
+    assert _build(out, "best selling car", catalog, snapshot).plan.limit == 10
+    assert _build(out, "top 3 cars by units", catalog, snapshot).plan.limit == 3
+    assert _build(out, "which five models sold best", catalog, snapshot).plan.limit == 5
+
+
+def test_time_split_only_when_asked(catalog: Catalog, snapshot: Any) -> None:
+    out = {
+        "metric": "units",
+        "dimensions": ["make", "month"],
+        "analysis": "trend",
+        "period": {"type": "relative", "relative": "last_n_months", "count": 6},
+    }
+    plan = _build(out, "units sold by make last 6 months", catalog, snapshot).plan
+    assert plan.dimensions == ["make"] and plan.analysis == "breakdown"
+    plan = _build(out, "monthly units sold by make last 6 months", catalog, snapshot).plan
+    assert "month" in plan.dimensions
+
+
+def test_growth_questions_rank_by_change(catalog: Catalog, snapshot: Any) -> None:
+    plan = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["region"],
+            "analysis": "period_growth",
+            "period": {"type": "relative", "relative": "last_quarter"},
+        },
+        "which region grew the most last quarter compared to the previous quarter",
+        catalog,
+        snapshot,
+    ).plan
+    assert plan.analysis == "growth_ranking"
+
+
+def test_this_year_is_year_to_date_and_measure_defaults_follow_the_rules(
+    catalog: Catalog, snapshot: Any
+) -> None:
+    plan = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["region"],
+            "analysis": "growth_ranking",
+            "period": {"type": "relative", "relative": "last_year"},
+        },
+        "which region declined the most this year",
+        catalog,
+        snapshot,
+        rules_metric="units",
+    ).plan
+    assert plan.period.relative == "ytd"
+    assert plan.metric == "units"  # no measure named: the pack/rules default applies
+
+
+def test_named_values_are_split_and_these_means_previous_rows(
+    catalog: Catalog, snapshot: Any
+) -> None:
+    previous = {
+        "metric": "units",
+        "dimensions": ["region"],
+        "filters": [
+            {"column": _column(catalog, "Make"), "value": "Mahindra", "values": []},
+        ],
+        "limit": 10,
+    }
+    plan = _build(
+        {
+            "metric": "units",
+            "dimensions": ["region"],
+            "filters": [{"field": "Make", "values": ["Mahindra", "Tata"]}],
+            "uses_previous": True,
+        },
+        "add tata",
+        catalog,
+        snapshot,
+        previous=previous,
+    ).plan
+    assert plan.dimensions == ["region", "make"]
+
+    previous = {
+        "metric": "revenue",
+        "dimensions": ["city"],
+        "filters": [],
+        "resultDimension": "city",
+        "resultValues": ["Mumbai", "Pune"],
+    }
+    plan = _build(
+        {"metric": "units", "dimensions": ["city"], "uses_previous": True},
+        "units sold for these cities",
+        catalog,
+        snapshot,
+        previous=previous,
+    ).plan
+    (only,) = plan.filters
+    assert set(only.values) == {"Mumbai", "Pune"}
+
+
+def test_follow_ups_keep_the_breakdown_and_carried_values_do_not_split(
+    catalog: Catalog, snapshot: Any
+) -> None:
+    car_type = _column(catalog, "Car Type")
+    family = ["SUV", "Compact SUV", "Mid SUV", "Premium SUV"]
+    previous = {
+        "metric": "revenue",
+        "dimensions": ["make"],
+        "filters": [{"column": car_type, "value": "SUV", "values": family}],
+    }
+    plan = _build(
+        {
+            "metric": "units",
+            "dimensions": ["make"],
+            "filters": [{"field": "Car Type", "values": family}],
+            "uses_previous": True,
+        },
+        "what about units sold?",
+        catalog,
+        snapshot,
+        previous=previous,
+    ).plan
+    assert plan.dimensions == ["make"]
+
+    previous = {"metric": "revenue", "dimensions": ["region"], "filters": []}
+    plan = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["quarter"],
+            "analysis": "trend",
+            "uses_previous": True,
+        },
+        "by quarter",
+        catalog,
+        snapshot,
+        previous=previous,
+    ).plan
+    assert plan.dimensions == ["region", "quarter"]
+
+
+def test_same_months_in_two_years(catalog: Catalog, snapshot: Any) -> None:
+    plan = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["year"],
+            "analysis": "period_growth",
+            "period": {"type": "years", "years": [2024, 2025], "months": [1, 3]},
+        },
+        "revenue jan to mar 2025 vs jan to mar 2024",
+        catalog,
+        snapshot,
+    ).plan
+    assert set(plan.period.years) == {2024, 2025}
+    assert plan.dimensions == ["year"] and plan.analysis == "breakdown"
 
 
 def test_unknown_ids_are_errors(catalog: Catalog, snapshot: Any) -> None:
