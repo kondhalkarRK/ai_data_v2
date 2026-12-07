@@ -24,6 +24,7 @@ from app.services.chat.semantic_query_planner import (
     SemanticQuery,
     plan_semantic_query,
     rewrite_question,
+    semantic_query_for_plan,
 )
 from app.services.chat.spell import correct_question
 from app.services.chat.value_dictionary import ValueDictionarySnapshot, resolver_for
@@ -139,6 +140,39 @@ def plan_turn(
                 turn.validation_error = sql_reason or "SQL does not cover the planned metrics"
             else:
                 turn.governed_sql = planned.sql
+    return turn
+
+
+def turn_from_plan(
+    industry: Industry,
+    question: str,
+    plan: QuestionPlan,
+    *,
+    pack: Any | None,
+    allowed_schema: dict[str, set[str]] | None,
+    contextual: bool = False,
+    resolution: Resolution | None = None,
+) -> TurnPlan:
+    """A turn for a plan read by the AI planner: same SemanticQuery and v1 checks as rules.
+
+    The v1 template SQL is only kept when it passes the same plan validation as in
+    ``plan_turn``; the v2 engine compiles ``planned.understood`` either way.
+    """
+    turn = TurnPlan(original=question, question=question, contextual=contextual)
+    if resolution is not None:
+        turn.resolution = resolution
+    planned = semantic_query_for_plan(industry, question, plan, pack=pack, contextual=contextual)
+    turn.planned = planned
+    turn.plan = planned.plan
+    if planned.sql:
+        ok, reason = validate_sql_against_plan(planned.sql, planned.plan, allowed_schema=allowed_schema)
+        sql_ok, sql_reason = sql_covers_plan_metrics(planned.plan, planned.sql)
+        if not ok:
+            turn.validation_error = reason or "SQL did not match the question plan"
+        elif not sql_ok:
+            turn.validation_error = sql_reason or "SQL does not cover the planned metrics"
+        else:
+            turn.governed_sql = planned.sql
     return turn
 
 

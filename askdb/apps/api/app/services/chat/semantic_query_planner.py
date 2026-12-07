@@ -270,6 +270,46 @@ def plan_semantic_query(
     return query
 
 
+def semantic_query_for_plan(
+    industry: Industry,
+    question: str,
+    plan: QuestionPlan,
+    *,
+    pack: object | None = None,
+    contextual: bool = False,
+) -> SemanticQuery:
+    """A plan read elsewhere (the AI planner), carried through the same joins and templates.
+
+    The plan is taken as given: no glossary override from the question text, no re-reading.
+    ``understood`` is what the v2 engine compiles; the v1 template is only its fallback.
+    """
+    rewritten = rewrite_question(question)
+    query = SemanticQuery(
+        original=question,
+        rewritten=rewritten,
+        plan=plan,
+        formula=business_formula(plan),
+        joins=join_path(plan),
+        chart_type=recommend_chart(plan, ["dimension", "metric"]),
+        glossary_matches=len(plan.glossary_hits),
+        contextual=contextual,
+    )
+    query.understood = copy.deepcopy(plan)
+    grain_before = plan.time_grain
+    hit = resolve_template(industry, rewritten, plan=plan, pack=pack)
+    if hit is not None:
+        query.sql = hit.sql
+        query.title = hit.title
+        query.glossary_matches = hit.glossary_matches
+        query.path = hit.path
+        query.chart_series = hit.series
+        query.defaulted_grain = grain_before is None and plan.time_grain is not None
+        query.chart_type = recommend_chart(plan, ["dimension", "metric"])
+    else:
+        query.path = "semantic"
+    return query
+
+
 _METRIC_WORDS = re.compile(
     r"\b(sales|sold|selling|revenue|units?|orders?|volume|premium|claims?|loss\s+ratio|"
     r"market\s+share|share|asp|average\s+selling\s+price)\b",

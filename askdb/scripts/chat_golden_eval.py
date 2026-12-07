@@ -53,6 +53,7 @@ class Outcome:
     rows: int = 0
     answer: str = ""
     sql: str = ""
+    ai: bool = False
     details: dict[str, Any] = field(default_factory=dict)
 
 
@@ -67,7 +68,9 @@ def ask(client: httpx.Client, api: str, question: str, conversation: str | None)
     response = client.post(f"{api}/api/v1/chat/ask-sync", json=body)
     ms = int((time.perf_counter() - started) * 1000)
     response.raise_for_status()
-    out: dict[str, Any] = {"ms": ms, "rows": None, "sql": "", "answer": "", "engine": ""}
+    out: dict[str, Any] = {
+        "ms": ms, "rows": None, "sql": "", "answer": "", "engine": "", "ai": False
+    }
     for event in response.json().get("events") or []:
         name = event.get("event") or event.get("type") or event.get("name")
         data = event.get("data")
@@ -82,6 +85,8 @@ def ask(client: httpx.Client, api: str, question: str, conversation: str | None)
             out["rows"] = data.get("rows") or []
         if name == "sql" and isinstance(data.get("sql"), str):
             out["sql"] = data["sql"]
+        if name == "stage" and data.get("stage") == "ai_plan":
+            out["ai"] = True
         if name == "stage" and data.get("stage") == "engine":
             out["engine"] = str(data.get("used") or "")
             out["analysis"] = str(data.get("analysis") or "")
@@ -185,9 +190,15 @@ def main() -> None:
     parser.add_argument("--api", default="http://127.0.0.1:8000")
     parser.add_argument("--only", default="", help="comma-separated groups or case ids")
     parser.add_argument("--report", default="", help="write the full result as JSON here")
+    parser.add_argument(
+        "--cases", default=str(GOLDEN), help="case file (default: the golden set)"
+    )
+    parser.add_argument(
+        "--pause", type=float, default=0.0, help="seconds between questions (LLM rate limits)"
+    )
     args = parser.parse_args()
 
-    cases = yaml.safe_load(GOLDEN.read_text(encoding="utf-8"))["cases"]
+    cases = yaml.safe_load(Path(args.cases).read_text(encoding="utf-8"))["cases"]
     only = {item.strip() for item in args.only.split(",") if item.strip()}
     if only:
         wanted = {c["id"] for c in cases if c["id"] in only or c["group"] in only}
@@ -204,7 +215,9 @@ def main() -> None:
     with psycopg.connect(dsn, connect_timeout=10) as db, httpx.Client(timeout=120) as client:
         db.read_only = True
         for case in cases:
-            conversation = conversations.get(case["after"]) if case.get("after") else None
+            if args.pause and outcomes:
+                time.sleep(args.pause)
+            conversation =conversations.get(case["after"]) if case.get("after") else None
             try:
                 result = ask(client, args.api, case["question"], conversation)
             except httpx.HTTPError as exc:
@@ -227,8 +240,17 @@ def main() -> None:
                 rows=len(rows),
                 answer=result["answer"][:300],
                 sql=" ".join(result["sql"].split())[:600],
+                ai=bool(result.get("ai")),
             )
-            if case.get("no_sql"):
+            if case.get("expect") == "clarify":
+                # Unknown names / unanswerable asks: asking back is right, a number is wrong.
+                outcome.passed = result.get("kind") == "clarification" or (
+                    not result["sql"] and bool(result["answer"])
+                )
+                outcome.reason = (
+                    "asked back / declined" if outcome.passed else "answered with SQL instead"
+                )
+            elif case.get("no_sql"):
                 # Small talk is answered, not asked back ("I found more than one way...").
                 asked_back = result.get("kind") == "clarification"
                 outcome.passed = not result["sql"] and bool(result["answer"]) and not asked_back
@@ -254,8 +276,8 @@ def main() -> None:
                 }
             outcomes.append(outcome)
             mark = "PASS" if outcome.passed else "FAIL"
-            engine = outcome.engine or "-"
-            print(f"{mark}  {outcome.id:<28} {engine:<3} {outcome.ms:>6} ms  {outcome.reason}")
+            engine = (outcome.engine or "-") + ("+ai" if outcome.ai else "")
+            print(f"{mark}  {outcome.id:<28} {engine:<6} {outcome.ms:>6} ms  {outcome.reason}")
             if not outcome.passed and outcome.answer:
                 print(f"      answer: {outcome.answer[:200]}")
             sys.stdout.flush()
@@ -265,6 +287,13 @@ def main() -> None:
         groups.setdefault(outcome.group, []).append(outcome.passed)
     total = sum(o.passed for o in outcomes)
     print(f"\n{total}/{len(outcomes)} passed")
+    timed = sorted(o.ms for o in outcomes if o.ms)
+    if timed:
+        p50, p95 = timed[len(timed) // 2], timed[int(len(timed) * 0.95) - 1]
+        print(
+            f"  latency p50 {p50} ms, p95 {p95} ms;"
+            f" AI planner used on {sum(o.ai for o in outcomes)}"
+        )
     for group, results in groups.items():
         print(f"  {group:<12} {sum(results)}/{len(results)}")
     if args.report:

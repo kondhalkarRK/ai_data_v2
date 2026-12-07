@@ -28,6 +28,8 @@ class CachedAnswer:
     data_as_of: str | None
     created_at: float
     tables: list[str]
+    # The plan that was answered, so a later ask can reuse it without asking the AI again.
+    plan_state: dict[str, Any] | None = None
 
 
 class QueryResultCache:

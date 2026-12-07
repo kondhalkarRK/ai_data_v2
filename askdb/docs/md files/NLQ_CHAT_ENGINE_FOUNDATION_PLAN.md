@@ -426,7 +426,7 @@ instead of again for each client.
 | **5. Answers + UX** | Clear, trusted answers | Facts + checked LLM narrative; editable interpretation chips; real streaming + working cancel; specific error messages | Number check never fails silently; user review of 30 answers |
 | **6. Multi-hop + why** | Deeper analysis | Planner (≤ 4 steps); driver analysis whose decompositions (volume × price, mix) are declared in the pack, not in code; target/forecast variance | Multi-step + why set ≥ 85% live |
 | **7. Learning loop** | Gets better with use | Verified questions stored per pack; feedback review; nightly eval of each pack's golden set | Weekly accuracy report from real usage |
-| **8. AI reads into a plan** | Free wording read reliably, compiler still writes SQL | See "Phase 8" below: AI → `AnalyticsSpec` JSON → code checks → compiler; staged behind `CHAT_AI_PLAN` | See the stage gates below |
+| **8. AI reads into a plan** | Free wording read reliably, compiler still writes SQL | See "Phase 8" below: AI → plan JSON → code checks → `QuestionPlan` → compiler; staged behind `CHAT_AI_PLAN` | See the stage gates below |
 | **9. Hybrid RAG** | Documents + data | Document intent in the same decision; evidence-marked context | RAG checkpoint items closed |
 
 **Phase 4 scope set by the user (2026-12-05):** AI Chat only, automotive only. No changes to
@@ -638,8 +638,18 @@ Item (c) above is therefore dropped for now.
 
 ### Phase 8 (proposed 2026-12-07): the AI reads the question into a plan
 
-**Status:** proposal only. No code has been written for it. Nothing changes for users until stage
-8A's numbers are reviewed and the user decides.
+**Status (2026-12-07):** built and measured (8A, results below). `CHAT_AI_PLAN` still defaults to
+`off`; switching it on is the user's decision. Code: `services/chat/ai_plan.py` (context, format,
+checks, AI call), `pipeline.turn_from_plan`, `semantic_query_planner.semantic_query_for_plan`, the
+mode switch in `ChatService.ask_stream`. Tests: `tests/unit/test_ai_plan.py`. Hold-out set:
+`tests/golden/automotive_holdout.yaml`.
+
+**Design correction after the spike.** The AI does not return `AnalyticsSpec` directly. It returns
+a small chat plan (metric, dimensions, filters, period, analysis), which code checks and turns into
+the same `QuestionPlan` the rules produce (through the follow-up state format, `state_to_plan`).
+Reason: `compile_v2` still applies its question-based adjustments, and narration, follow-up memory,
+chips, confidence and the answer cache all read `QuestionPlan`. So the AI path reuses every
+downstream step unchanged, and `compile_v2` must accept the plan before it is used.
 
 #### Why, and why this is not a change of direction
 - Sections 1, 2 (principle 3) and 5.3 of this plan already chose this design: the language
@@ -685,6 +695,42 @@ Item (c) above is therefore dropped for now.
 
 Rough effort: 8A about 3 days including the hold-out set, 8B about 2 days, 8C about 1 day plus the
 2-week watch. Each stage is its own commit.
+
+#### 8A results (2026-12-07, live: gemini via the configured provider, real database)
+Executed-result grading with `scripts/chat_golden_eval.py` (`--cases`, `--pause 6` for the free
+tier's rate limit). Hold-out: 38 new questions (6 misspellings, 6 comparisons, 8 casual, 4 periods,
+5 rankings/filters, 5 follow-ups, 4 must-ask-back).
+
+| Mode | Golden 60 | Hold-out 38 | AI used on | p50 / p95 | Tokens per AI call |
+|---|---|---|---|---|---|
+| `off` (rules) | 60/60 | 35/38 | 0 | 0.15 s / 0.5 s | 0 |
+| `rescue` | **60/60** | 35/38 | 4 (all asked back correctly) | 0.13 s / 1.5 s | ~1.6k |
+| `primary` | **47/60** | **38/38** | 52 / 37 | 1.0 s / 1.4–1.7 s | ~1.6k (avg 1,576) |
+
+- **Silent drops: 0** in every run. The check caught the AI dropping a named value in tests, and
+  unknown names (zyxwq, Ferrari, zorbex) were asked about in all modes.
+- **Primary fails its gate** (it must be ≥ rules on golden). Its 13 misses are pack knowledge the
+  AI is not given yet, not reading errors: "SUV" means the SUV family of car types (4 cases);
+  growth / decline questions read as plain totals (2); "best selling car" / "worst region" answered
+  with one row instead of the ranked list (2); top-N per group; "add Kia" to the previous filter;
+  same months in two years; trend by car type in a chain (2).
+- **Primary wins on the hold-out set** (38 vs 35): "what's our best city" (rules answered by
+  region), "how are hyundai models doing on revenue" (rules dropped the split), and hatchback
+  units (rules widened to the hatchback family). Rescue cannot help these, because the rules
+  answered them wrongly without asking, so rescue never ran.
+- **Fallback verified live:** with the free-tier 429s and then the open circuit breaker, every
+  question fell back to the rules and was still answered correctly.
+- A bug found and fixed during 8A: the AI listed plain typos ("revnue", "safri") as unmatched,
+  which caused needless questions. Now an AI-listed word counts only if the value list could not
+  place it either and no planned value covers it.
+
+**Decision state:** `CHAT_AI_PLAN` stays `off` by default. `rescue` is safe (golden 60/60) but shows
+no gain on these sets. `primary` needs the next step below before it can pass.
+
+**Next step for primary (8A-2):** give the AI the pack knowledge it is missing, from the pack only
+(no question-specific rules): value groups ("SUV" → the SUV car types, as the rules use), the
+`default_readings` for "best/worst", and examples for growth, top-N per group, multi-year months
+and adding to a previous filter. Then re-run both sets; primary moves on only at golden ≥ 60/60.
 
 #### Fallback plan
 - **Per question.** AI timeout, quota exhausted, invalid JSON after one retry, or failed checks →

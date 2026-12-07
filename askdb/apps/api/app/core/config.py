@@ -146,6 +146,11 @@ class Settings(BaseSettings):
     # the semantic pack, with the v1 templates answering only what v2 declines; v1 = templates
     # only (instant rollback); shadow = v1 answers, v2 compiles alongside and is logged.
     chat_engine: Literal["v1", "shadow", "v2"] = "v2"
+    # Phase 8 (CHAT_AI_PLAN): the AI reads the question into a checked plan; the compiler
+    # writes SQL. off = rules only; shadow = rules answer, the AI plan is logged beside them;
+    # rescue = the AI plan is tried only where the rules would ask or give up; primary = the
+    # AI plan first for new questions, rules as the fallback. Any AI failure -> rules.
+    chat_ai_plan: Literal["off", "shadow", "rescue", "primary"] = "off"
     # Let the LLM rephrase a question into governed vocabulary before asking the user.
     nlq_llm_interpretation: bool = True
     # Entity Catalog refresh in the background at startup (best effort, per industry).

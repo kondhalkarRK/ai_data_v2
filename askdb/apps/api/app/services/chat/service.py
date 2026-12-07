@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -29,6 +30,7 @@ from app.rag.generation import grounded_document_reply
 from app.semantic.service import SemanticService
 from app.services.analytics.catalog import Catalog
 from app.services.catalog import EntityCatalogService
+from app.services.chat.ai_plan import AiPlanOutcome, plan_with_ai, same_reading
 from app.services.chat.chat_vocabulary import (
     all_vocabularies,
     load_chat_vocabulary,
@@ -41,7 +43,7 @@ from app.services.chat.clarification import (
     recovery_for_failure,
     resolution_notes,
 )
-from app.services.chat.conversation_context import plan_state, result_entities
+from app.services.chat.conversation_context import plan_state, result_entities, state_to_plan
 from app.services.chat.conversation_memory import (
     DocumentContext,
     ResultMeta,
@@ -52,6 +54,7 @@ from app.services.chat.conversation_memory import (
     build_analytical_context,
     empty_memory,
     is_refresh_request,
+    plan_state_from_memory,
     resolve_incoming_message,
     revalidate_plan_for_scope,
     session_memory_storage_error,
@@ -99,7 +102,7 @@ from app.services.chat.non_data_handlers import (
     general_knowledge_reply,
     no_documents_reply,
 )
-from app.services.chat.pipeline import TurnPlan, plan_turn
+from app.services.chat.pipeline import TurnPlan, plan_turn, turn_from_plan
 from app.services.chat.pre_plan import early_route, plan_with_rewrites, run_pre_plan
 from app.services.chat.profiler import PROFILER, QueryProfile
 from app.services.chat.query_cache import QUERY_CACHE, CachedAnswer
@@ -160,6 +163,33 @@ def _worth_reinterpreting(turn: TurnPlan) -> bool:
     if turn.clarify_reason in {"needs_clarification", "unresolved"}:
         return True
     return turn.clarification is None and not turn.governed_sql
+
+
+# Clarifications written in the pack (ambiguous words, unsupported data) stay with the rules.
+_CURATED_CLARIFY = {"ambiguous", "planner_ambiguous", "unsupported"}
+_SHADOW_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _rules_answer(turn: TurnPlan, catalog: Catalog | None, engine_mode: str) -> bool:
+    """Would the rules pipeline answer this turn with SQL (v1 template or v2 compiler)?"""
+    if turn.clarification is not None or turn.plan is None:
+        return False
+    if turn.governed_sql:
+        return True
+    if catalog is None or engine_mode == "v1" or turn.planned is None:
+        return False
+    understood = turn.planned.understood or turn.plan
+    return compile_v2(understood, turn.question, catalog).sql is not None
+
+
+def _ai_plan_wanted(mode: str, turn: TurnPlan, rules_answer: bool) -> bool:
+    """CHAT_AI_PLAN: rescue = only where the rules would ask or give up; primary = always
+    (except the pack's own clarifications)."""
+    if turn.clarify_reason in _CURATED_CLARIFY:
+        return False
+    if mode == "primary":
+        return True
+    return mode == "rescue" and not rules_answer
 
 
 def _force_clarification(turn: TurnPlan, message: str) -> TurnPlan:
@@ -1050,7 +1080,116 @@ class ChatService:
                     prior_state=prior_state,
                     surprise_sql=surprise_sql,
                 )
+        # Phase 8 (CHAT_AI_PLAN): the AI reads the question into a checked plan. Only a plan
+        # that passed every check and compiles replaces the rules turn; anything else leaves
+        # the rules turn (and the steps below) exactly as before.
+        ai_mode = self._settings.chat_ai_plan
+        ai_outcome: AiPlanOutcome | None = None
+        ai_cached_plan = False
         if (
+            ai_mode != "off"
+            and llm_ready
+            and semantic_pack is not None
+            and surprise_sql is None
+            and not verified
+            and not rule_route_interrupts_analytical_context(question, self._industry)
+        ):
+            ai_catalog = Catalog(self._industry, semantic_pack)
+            ai_previous = prior_state or (
+                plan_state_from_memory(session_memory) if session_memory.analytical else None
+            )
+            ai_args: dict[str, Any] = {
+                "settings": self._settings,
+                "industry": self._industry,
+                "question": question,
+                "catalog": ai_catalog,
+                "snapshot": value_dictionary,
+                "resolution": turn.resolution,
+                "resolver": resolver,
+                "previous": ai_previous,
+                "example_state": self._example_state(value_dictionary, semantic_pack),
+                "model_override": model_override,
+            }
+            rules_answer = _rules_answer(turn, ai_catalog, self._settings.chat_engine)
+            if ai_mode == "shadow":
+                rules_plan = (
+                    (turn.planned.understood if turn.planned else None) or turn.plan
+                    if rules_answer
+                    else None
+                )
+                self._shadow_ai_plan(
+                    ai_args, rules_plan, question, await self._industry_data_as_of()
+                )
+            elif _ai_plan_wanted(ai_mode, turn, rules_answer):
+                as_of = await self._industry_data_as_of()
+                hit = (
+                    None
+                    if bypass_query_cache
+                    else QUERY_CACHE.get(
+                        industry=self._industry.value,
+                        question=question,
+                        current_data_as_of=as_of,
+                        scope=self._cache_scope(),
+                    )
+                )
+                if hit is not None and hit.plan_state:
+                    # Answered before: reuse that plan (the cache check below answers it) and
+                    # spend no tokens.
+                    turn = turn_from_plan(
+                        self._industry,
+                        question,
+                        state_to_plan(self._industry, hit.plan_state),
+                        pack=semantic_pack,
+                        allowed_schema=allowed_schema,
+                        resolution=turn.resolution,
+                    )
+                    ai_cached_plan = True
+                elif hit is None:
+                    yield _sse("stage", {"stage": "ai_plan"})
+                    ai_outcome = await plan_with_ai(**ai_args, data_as_of=as_of)
+                    timings.llm_generation_ms += ai_outcome.latency_ms
+                    profile.llm_calls += ai_outcome.attempts
+                    await record_reply(
+                        LlmReply(
+                            text="",
+                            model=ai_outcome.model,
+                            prompt_tokens=ai_outcome.prompt_tokens,
+                            completion_tokens=ai_outcome.completion_tokens,
+                            latency_ms=ai_outcome.latency_ms,
+                            used_llm=True,
+                        )
+                    )
+                    if ai_outcome.status == "planned" and ai_outcome.plan is not None:
+                        ai_turn = turn_from_plan(
+                            self._industry,
+                            question,
+                            ai_outcome.plan,
+                            pack=semantic_pack,
+                            allowed_schema=allowed_schema,
+                            contextual=ai_outcome.contextual,
+                            resolution=turn.resolution,
+                        )
+                        logger.info(
+                            "chat_ai_plan_used mode=%s question=%r reading=%r rules_answer=%s",
+                            ai_mode,
+                            question[:180],
+                            ai_outcome.reading,
+                            rules_answer,
+                        )
+                        turn = ai_turn
+                        reinterpreted = ai_outcome.reading
+                        profile.route_source = "ai_plan"
+                    else:
+                        logger.info(
+                            "chat_ai_plan_fallback mode=%s status=%s error=%s",
+                            ai_mode,
+                            ai_outcome.status,
+                            ai_outcome.error,
+                        )
+        ai_planned = ai_cached_plan or (ai_outcome is not None and ai_outcome.status == "planned")
+        if ai_planned:
+            pass  # the older AI restatement steps below are the fallback, not needed here
+        elif (
             llm_ready
             and self._settings.nlq_llm_interpretation
             and self._settings.chat_structured_classifier_enabled
@@ -1977,6 +2116,11 @@ class ChatService:
             "engine": engine_used,
             "verified": bool(verified),
             "readAs": reinterpreted,
+            "aiPlan": (
+                {"mode": ai_mode, "cached": True}
+                if ai_cached_plan
+                else {"mode": ai_mode, **ai_outcome.trace()} if ai_outcome is not None else None
+            ),
         }
         history.latency_ms = latency_ms
         history.status = "completed"
@@ -2029,6 +2173,7 @@ class ChatService:
                     data_as_of=data_as_of,
                     created_at=time.time(),
                     tables=query_meta.tables_used,
+                    plan_state=plan_state(plan),
                 ),
             )
 
@@ -2130,6 +2275,54 @@ class ChatService:
             plan=plan,
             pack=pack,
         )
+
+    def _example_state(self, snapshot: ValueDictionarySnapshot, pack: Any) -> Any:
+        """How the rules plan a pack example question (the AI's few-shot examples)."""
+
+        def make(text_: str) -> dict[str, Any] | None:
+            example = plan_turn(
+                self._industry, text_, snapshot=snapshot, pack=pack, allowed_schema=None
+            )
+            if example.clarification is not None or example.plan is None:
+                return None
+            understood = (example.planned.understood if example.planned else None) or example.plan
+            return plan_state(understood)
+
+        return make
+
+    def _shadow_ai_plan(
+        self,
+        args: dict[str, Any],
+        rules_plan: QuestionPlan | None,
+        question: str,
+        data_as_of: str | None,
+    ) -> None:
+        """CHAT_AI_PLAN=shadow: plan with the AI beside the rules and log whether they agree.
+
+        Runs after the answer starts (never blocks or changes it); no database work.
+        """
+
+        async def run() -> None:
+            try:
+                outcome = await plan_with_ai(**args, data_as_of=data_as_of)
+                logger.info(
+                    "chat_ai_plan_shadow same=%s ai_status=%s question=%r ai=%r rules=%r "
+                    "tokens=%d ms=%d error=%s",
+                    same_reading(outcome.plan, rules_plan),
+                    outcome.status,
+                    question[:180],
+                    outcome.reading,
+                    interpretation(rules_plan) if rules_plan is not None else None,
+                    outcome.prompt_tokens + outcome.completion_tokens,
+                    outcome.latency_ms,
+                    outcome.error,
+                )
+            except Exception:
+                logger.warning("chat_ai_plan_shadow failed", exc_info=True)
+
+        task = asyncio.create_task(run())
+        _SHADOW_TASKS.add(task)
+        task.add_done_callback(_SHADOW_TASKS.discard)
 
     async def _industry_data_as_of(self) -> str | None:
         # The pack's first `date_columns` entry is its main fact; insurance keeps its probe.
