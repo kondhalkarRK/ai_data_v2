@@ -48,6 +48,7 @@ from app.services.analytics.compiler import (
     BuilderCompileError,
     BuilderQuery,
     compile_builder_query,
+    compile_previous_period,
     driver_sql,
 )
 from app.services.analytics.insights import (
@@ -135,6 +136,16 @@ def _capabilities(catalog: Catalog, first: date | None, as_of: date | None) -> A
     )
 
 
+COMPARABLE_ANALYSES = frozenset({"basic", "breakdown", "comparison", "top_n", "bottom_n"})
+
+
+def _change_pct(current: object, previous: object) -> float | None:
+    """Percent change; None when either side is missing or the previous value is zero."""
+    if not isinstance(current, int | float) or not isinstance(previous, int | float) or not previous:
+        return None
+    return round(100.0 * (current - previous) / abs(previous), 2)
+
+
 def _as_date(value: object) -> date | None:
     if isinstance(value, datetime):
         return value.date()
@@ -208,7 +219,8 @@ class AnalyticsService:
         scope = await load_region_scope(self._app, self._user)
         for filt in spec.filters:
             domain = (filt.domain or "").casefold()
-            if domain in {"region", "city", "state"}:
+            # Excluding a region can't widen access: the scoped connection still limits rows.
+            if domain in {"region", "city", "state"} and not filt.excludes:
                 for value in filt.values:
                     assert_requested_region(scope, value)
         catalog = await catalog_for(self._semantic, self._industry)
@@ -279,6 +291,13 @@ class AnalyticsService:
         chart, viz = build_chart(query, columns, rows, spec.viz)
         warnings = [issue.message for issue in report.issues if issue.severity == "warning"]
         notes = list(query.notes)
+        comparison: dict[str, Any] | None = None
+        # Growth contribution uses compare_to as its own base period, not as an overlay.
+        overlay = spec.compare_to and query.analysis != "growth_contribution"
+        if overlay and query_override is None and not daily and bi_grain is None:
+            columns, rows, comparison, note = await self._compare(spec, catalog, query, columns, rows)
+            if note:
+                notes.append(note)
         if (daily or bi_grain in {"day", "week"}) and as_of and spec.date_to and as_of.isoformat() < spec.date_to:
             notes.append(
                 f"Requested dates extend beyond warehouse coverage ({as_of.isoformat()}). "
@@ -311,8 +330,60 @@ class AnalyticsService:
                 "partialPeriod": partial,
                 "notes": notes,
                 "warnings": warnings,
+                "comparison": comparison,
             },
         )
+
+    async def _compare(
+        self,
+        spec: AnalyticsSpec,
+        catalog: Catalog,
+        query: BuilderQuery,
+        columns: list[str],
+        rows: list[dict[str, Any]],
+    ) -> tuple[list[str], list[dict[str, Any]], dict[str, Any] | None, str | None]:
+        """Add the previous period's value and the change to every row of a total or breakdown."""
+        if query.analysis not in COMPARABLE_ANALYSES or query.time_column:
+            return columns, rows, None, (
+                "Comparison applies to totals and breakdowns without a time dimension; "
+                "use growth analyses for trends."
+            )
+        assert spec.compare_to is not None
+        try:
+            previous_query, label = compile_previous_period(spec, catalog, spec.compare_to)
+            result = await self._analytics.execute(text(previous_query.sql))
+            previous_rows = result.mappings().fetchmany(MAX_ROWS + 1)
+        except BuilderCompileError:
+            return columns, rows, None, "Pick a date range to compare with an earlier period."
+        except Exception:
+            logger.warning("Analytics Builder comparison query failed", exc_info=True)
+            return columns, rows, None, "The comparison period could not be loaded; showing current values only."
+        metric = query.metric_column
+        keys = query.category_columns
+        previous_by_key = {
+            tuple(_jsonable(row.get(k)) for k in keys): _jsonable(row.get(metric))
+            for row in previous_rows
+        }
+        previous_column, change_column = f"previous_{metric}", "change_pct"
+        merged = []
+        for row in rows:
+            before = previous_by_key.get(tuple(row.get(k) for k in keys))
+            merged.append({**row, previous_column: before, change_column: _change_pct(row.get(metric), before)})
+        current_total = previous_total = None
+        if not keys and merged:
+            current_total, previous_total = merged[0].get(metric), merged[0].get(previous_column)
+        comparison = {
+            "compareTo": spec.compare_to,
+            "label": label,
+            "metricColumn": metric,
+            "previousColumn": previous_column,
+            "changeColumn": change_column,
+            "current": current_total,
+            "previous": previous_total,
+            "changePct": _change_pct(current_total, previous_total),
+            "sql": previous_query.sql,
+        }
+        return [*columns, previous_column, change_column], merged, comparison, None
 
     async def _prepare(self) -> None:
         try:

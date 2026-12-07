@@ -103,7 +103,7 @@ def names_several_values(filt: ExtractedFilter) -> bool:
     return len(phrases) != 1
 
 
-_FILTER_OPERATORS = {"=", "!=", "<>", ">", ">=", "<", "<=", "IN"}
+_FILTER_OPERATORS = {"=", "!=", "<>", ">", ">=", "<", "<=", "IN", "NOT IN"}
 
 
 def sql_literal(value: str) -> str:
@@ -116,6 +116,10 @@ def filter_predicate(expression: str, filt: ExtractedFilter) -> str:
     if operator not in _FILTER_OPERATORS:
         raise ValueError(f"Unsupported filter operator '{filt.operator}'")
     values = filt.all_values
+    if operator == "NOT IN":
+        # NULLs are kept: "not Tata" should still count sales with no recorded make.
+        listed = ", ".join(sql_literal(value) for value in values)
+        return f"({expression} IS NULL OR {expression} NOT IN ({listed}))"
     if operator == "IN" or len(values) > 1:
         return f"{expression} IN ({', '.join(sql_literal(value) for value in values)})"
     return f"{expression} {operator} {sql_literal(values[0])}"

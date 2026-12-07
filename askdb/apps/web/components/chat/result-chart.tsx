@@ -12,7 +12,10 @@ import { cn } from "@/lib/utils";
 /** Optional report-only formatting; ordinary chat charts retain existing defaults. */
 export const ChartValueFormatContext = React.createContext<{ compact: (value: number) => string; exact: (value: number) => string; categoryColor?: (label: string) => string; currency?: boolean } | null>(null);
 
-export type ChartKind = "bar" | "line" | "area" | "pie" | "scatter";
+/** Optional click on a bar, point or slice (Analytics Builder drill-down); receives the row index. */
+const PointClickContext = React.createContext<((index: number) => void) | null>(null);
+
+export type ChartKind ="bar" | "line" | "area" | "pie" | "scatter";
 
 const CHART_KINDS: Array<{ id: ChartKind; label: string }> = [
   { id: "bar", label: "Bar" },
@@ -47,7 +50,13 @@ export function ResultChart({
   hideControls = false,
   hideHeading = false,
   metricFormat,
+  onPointClick,
+  pointClickLabel,
 }: {
+  /** Called with the clicked row; bars, points and slices become buttons. */
+  onPointClick?: (row: Record<string, unknown>) => void;
+  /** Hint shown under the chart when points are clickable. */
+  pointClickLabel?: string;
   xKey: string;
   yKey: string;
   rows: Array<Record<string, unknown>>;
@@ -93,6 +102,10 @@ export function ResultChart({
     currency: true,
   } : null);
   const themeKey = useChartThemeKey();
+  const clickPoint = React.useMemo(
+    () => (onPointClick ? (index: number) => { const row = rows[index]; if (row) onPointClick(row); } : null),
+    [onPointClick, rows],
+  );
 
   React.useEffect(() => {
     if (keys.includes(initialX)) setXKey(initialX);
@@ -167,7 +180,7 @@ export function ResultChart({
 
       {mixedCurrency && <p className="text-xs text-muted-foreground">These metrics have different units. Select a metric using Y Axis to view it without mixing currency and counts.</p>}
       {(currency || valueFormat?.currency) && <p className="text-[11px] text-muted-foreground">{DISPLAY_CURRENCY_NOTE}</p>}
-      <ChartValueFormatContext.Provider value={valueFormat}><React.Fragment key={themeKey}>
+      <ChartValueFormatContext.Provider value={valueFormat}><PointClickContext.Provider value={clickPoint}><React.Fragment key={themeKey}>
         {multi ? (
           <MultiSeriesChart
             rows={rows.slice(0, 48)}
@@ -188,7 +201,8 @@ export function ResultChart({
             anomalies={anomalies}
           />
         )}
-      </React.Fragment></ChartValueFormatContext.Provider>
+      </React.Fragment></PointClickContext.Provider></ChartValueFormatContext.Provider>
+      {clickPoint && pointClickLabel ? <p className="text-[10px] text-muted-foreground">{pointClickLabel}</p> : null}
     </div>
   );
 }
@@ -238,6 +252,7 @@ function MultiSeriesChart({
   chartType: Exclude<ChartKind, "pie">;
 }) {
   const valueFormat = React.useContext(ChartValueFormatContext);
+  const click = React.useContext(PointClickContext);
   const [hover, setHover] = React.useState<number | null>(null);
   const width = 640;
   const height = 260;
@@ -341,6 +356,8 @@ function MultiSeriesChart({
               width={slot}
               height={plotH}
               fill="transparent"
+              className={click ? "cursor-pointer" : undefined}
+              onClick={click ? () => click(index) : undefined}
               onMouseEnter={() => setHover(index)}
               onMouseLeave={() => setHover(null)}
             />
@@ -433,6 +450,7 @@ function CartesianChart({
   anomalies: AnomalyMarker[];
 }) {
   const valueFormat = React.useContext(ChartValueFormatContext);
+  const click = React.useContext(PointClickContext);
   const gradientId = React.useId().replace(/:/g, "");
   const width = 640;
   const height = 260;
@@ -512,6 +530,8 @@ function CartesianChart({
           return (
             <g
               key={point.index}
+              className={click ? "cursor-pointer" : undefined}
+              onClick={click ? () => click(point.index) : undefined}
               onMouseEnter={() => setHover(point.index)}
               onMouseLeave={() => setHover(null)}
             >
@@ -596,6 +616,7 @@ function PieChart({
   yKey: string;
 }) {
   const valueFormat = React.useContext(ChartValueFormatContext);
+  const click = React.useContext(PointClickContext);
   const total = Math.max(
     points.reduce((sum, point) => sum + Math.abs(point.y), 0),
     1,
@@ -634,6 +655,8 @@ function PieChart({
             d={slice.d}
             fill={valueFormat?.categoryColor?.(String(slice.x)) ?? palette[index % palette.length]}
             opacity={hover == null || hover === slice.index ? 0.92 : 0.35}
+            className={click ? "cursor-pointer" : undefined}
+            onClick={click ? () => click(slice.index) : undefined}
             onMouseEnter={() => setHover(slice.index)}
             onMouseLeave={() => setHover(null)}
           />

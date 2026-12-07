@@ -22,7 +22,7 @@ from app.services.analytics.bi.planning import (
     validate,
     validate_chart,
 )
-from app.services.analytics.bi.repository import context, owned, persist, view
+from app.services.analytics.bi.repository import analysis_panels, context, owned, persist, view
 from app.services.analytics.runner import AnalyticsService
 from app.services.executive.dashboard import QueryMeter
 from app.services.security.region_scope import forbidden_zones
@@ -166,6 +166,23 @@ async def turn(base: AnalyticsService, report_id: uuid.UUID, body: BiTurnRequest
             state.plan = refresh_dates(state.plan, now)
             state.pending = None
             answer = "Refreshing report data. Relative periods now use the current business date; previous results remain labeled until replaced."
+        elif body.action == "add_analysis":
+            title, added = await analysis_panels(
+                base, body.value or "", catalog, prefix=f"custom-{body.request_id.hex[:8]}"
+            )
+            if state.plan:
+                if len(state.plan.panels) + len(added) > 6:
+                    raise ValidationError(
+                        "A report holds up to 6 panels. Remove one, then add this analysis again."
+                    )
+                plan = state.plan.model_copy(deep=True)
+                plan.panels.extend(added)
+                plan.answer_kind = "report" if len(plan.panels) > 1 else plan.answer_kind
+                state.plan = plan
+            else:
+                state.plan = BiPlan(title=title, panels=added[:6])
+            state.pending = None
+            answer = f"Added “{title}” from Custom Report with its exact dates."
         elif body.action == "filter":
             if not state.plan or not body.report_filter:
                 raise ValidationError("Choose a valid report period before applying filters.")

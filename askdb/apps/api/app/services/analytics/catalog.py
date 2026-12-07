@@ -7,6 +7,7 @@ SQL is compiled, so an invalid combination never reaches the database.
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -457,6 +458,8 @@ class Selection:
     dimensions: list[DimensionDef] = field(default_factory=list)
     unknown_dimensions: list[str] = field(default_factory=list)
     filters: list[tuple[ValueDomain | None, str, list[str]]] = field(default_factory=list)
+    # Raw domain names of filters that exclude their values (NOT IN) instead of keeping them.
+    excluded: set[str] = field(default_factory=set)
     date_preset: str | None = None
 
     @property
@@ -604,11 +607,42 @@ class Catalog:
             values = list(dict.fromkeys(v for v in filt.values if str(v).strip()))
             if values:
                 selection.filters.append((self.domain(filt.domain), filt.domain, values))
+                if filt.excludes:
+                    selection.excluded.add(filt.domain)
         preset = spec.date_preset
         if preset in LEGACY_DATE_PRESETS:
             preset = LEGACY_DATE_PRESETS[preset]
         selection.date_preset = preset or None
         return selection
+
+    def drill_paths(self) -> dict[str, str]:
+        """Next level for each dimension, from the pack's hierarchies (first one wins).
+
+        Levels the builder can't group by (e.g. a country column) are skipped, and a
+        dimension only drills into one that has a filter domain, so the drilled value
+        can be kept as a filter.
+        """
+        model = getattr(self.pack, "model", None)
+        hierarchies = getattr(model, "hierarchies", None) or {}
+        paths: dict[str, str] = {}
+        for levels in hierarchies.values():
+            resolved: list[str] = []
+            for level in levels or []:
+                dim = self.dimension(str(level))
+                if dim is not None and not dim.time and dim.id not in resolved:
+                    resolved.append(dim.id)
+            for parent, child in itertools.pairwise(resolved):
+                if parent in paths or self.domain_for_dimension(parent) is None:
+                    continue
+                # Two hierarchies may order the same levels differently (city → region and
+                # region → city); never add a step that leads back to where it started.
+                step, seen = child, {parent}
+                while step in paths and step not in seen:
+                    seen.add(step)
+                    step = paths[step]
+                if step != parent:
+                    paths[parent] = child
+        return paths
 
     # -- helpers --
 
@@ -643,6 +677,7 @@ class Catalog:
         self, *, data_as_of: str | None = None, data_from: str | None = None
     ) -> AnalyticsCapabilities:
         measures = self._pack_measures()
+        drill = self.drill_paths()
         return AnalyticsCapabilities(
             metrics=[
                 MetricCapability(
@@ -663,6 +698,7 @@ class Catalog:
                     group=d.group,
                     time=d.time,
                     filter_domain=(dom.name if (dom := self.domain_for_dimension(d.id)) else None),
+                    drill_to=drill.get(d.id),
                 )
                 for d in self.dimensions
             ],

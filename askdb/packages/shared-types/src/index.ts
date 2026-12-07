@@ -423,7 +423,29 @@ export type AnalyticsRankMethod = "rank" | "dense_rank" | "row_number";
 export interface AnalyticsFilterSpec {
   domain: string;
   values: string[];
+  /** "=" keeps the values (default); "!=" excludes them. */
   operator?: string;
+}
+
+/** Keep only groups whose primary metric passes a threshold. */
+export interface AnalyticsValueFilter {
+  operator: ">" | ">=" | "<" | "<=";
+  value: number;
+}
+
+export type AnalyticsCompareTo = "previous_period" | "previous_year";
+
+/** Previous-period values added to a total or breakdown (meta.comparison). */
+export interface AnalyticsComparison {
+  compareTo: AnalyticsCompareTo;
+  label: string;
+  metricColumn: string;
+  previousColumn: string;
+  changeColumn: string;
+  current: number | null;
+  previous: number | null;
+  changePct: number | null;
+  sql?: string;
 }
 
 export interface AnalyticsSpec {
@@ -440,6 +462,8 @@ export interface AnalyticsSpec {
   dateTo?: string | null;
   rankMethod?: AnalyticsRankMethod;
   window?: number;
+  compareTo?: AnalyticsCompareTo | null;
+  valueFilter?: AnalyticsValueFilter | null;
 }
 
 export interface AnalyticsNarration {
@@ -463,6 +487,7 @@ export interface AnalyticsRunMeta {
   partialPeriod?: string | null;
   notes?: string[];
   warnings?: string[];
+  comparison?: AnalyticsComparison | null;
   [key: string]: unknown;
 }
 
@@ -538,7 +563,15 @@ export interface AnalyticsCapabilities {
     supported: boolean;
     reason?: string | null;
   }>;
-  dimensions: Array<{ id: string; label: string; group: string; time: boolean; filterDomain?: string | null }>;
+  dimensions: Array<{
+    id: string;
+    label: string;
+    group: string;
+    time: boolean;
+    filterDomain?: string | null;
+    /** Next level of the pack hierarchy (make → vehicle type → model). */
+    drillTo?: string | null;
+  }>;
   analyses: Array<{ id: AnalyticsAnalysisKind; label: string; group: string; description: string; requirement: string }>;
   filterDomains: Array<{ id: string; label: string }>;
   datePresets: Array<{ id: string; label: string }>;

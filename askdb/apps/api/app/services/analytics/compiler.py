@@ -159,6 +159,34 @@ def _whole_years(spec: AnalyticsSpec) -> bool:
     )
 
 
+def spec_window(spec: AnalyticsSpec, catalog: Catalog) -> DateWindow | None:
+    """The SQL date bounds a spec's date range resolves to (anchored to the latest data)."""
+    selection = catalog.resolve(spec)
+    if selection.metric is None or not selection.metric.supported:
+        raise BuilderCompileError("No supported metric selected")
+    return _Compiler(spec, selection, catalog).window
+
+
+def compile_previous_period(
+    spec: AnalyticsSpec, catalog: Catalog, compare_to: str
+) -> tuple[BuilderQuery, str]:
+    """The same totals for the comparison period, ungrouped by rank or limit.
+
+    Used to add previous values and the change to a total or breakdown; every group is
+    returned (basic analysis, row cap) so a top-N row can find its previous value even if it
+    wasn't in the previous top N. The threshold filter is dropped for the same reason.
+    """
+    previous = spec.model_copy(
+        update={"analysis": "basic", "limit": MAX_ROWS, "value_filter": None, "compare_to": None}
+    )
+    selection = catalog.resolve(previous)
+    if selection.metric is None or not selection.metric.supported:
+        raise BuilderCompileError("No supported metric selected")
+    compiler = _Compiler(previous, selection, catalog)
+    label = compiler.use_previous_window(compare_to)
+    return compiler.compile(), label
+
+
 def compile_builder_query(
     spec: AnalyticsSpec, catalog: Catalog, *, daily: bool = False, bi_grain: str | None = None
 ) -> BuilderQuery:
@@ -232,14 +260,15 @@ class _Compiler:
             if domain is None:
                 continue
             multi = len(values) > 1
+            excluded = raw in self.sel.excluded
             filters.append(
                 ExtractedFilter(
                     column=domain.qualified_column,
-                    operator="IN" if multi else "=",
+                    operator="NOT IN" if excluded else "IN" if multi else "=",
                     value=values[0],
-                    label=f"{raw} = {', '.join(values)}",
+                    label=f"{raw} {'not in' if excluded else '='} {', '.join(values)}",
                     source="analytics_builder",
-                    values=tuple(values) if multi else (),
+                    values=tuple(values) if multi or excluded else (),
                 )
             )
         return filters
@@ -299,8 +328,40 @@ class _Compiler:
             + ("\n" + "\n".join(joins) if joins else "")
             + (f"\nWHERE {' AND '.join(where)}" if where else "")
             + (f"\nGROUP BY {', '.join(expressions)}" if expressions else "")
+            + self._having()
         )
         return sql, [d.alias for d in self.dims]
+
+    def _having(self) -> str:
+        """Threshold on the primary metric per group ("models with revenue above X")."""
+        rule = self.spec.value_filter
+        planned = {*TARGET_METRICS.values(), *FORECAST_METRICS.values()}
+        if rule is None or self.metric_def.id in planned:
+            return ""
+        expression = self.metric.expression.format(alias=self.alias)
+        return f"\nHAVING {expression} {rule.operator} {float(rule.value)!r}"
+
+    def use_previous_window(self, compare_to: str) -> str:
+        """Swap the date range for the comparison period; returns its label.
+
+        Same rules as growth contribution: the current range stops at the latest loaded
+        date, and the previous range covers the same elapsed span, so a partial month is
+        compared with the same days of the month before (or a year before).
+        """
+        if self.window is None or not self.window.start or not self.window.end:
+            raise BuilderCompileError("A comparison needs a date range")
+        start, end = self.window.start, self.window.end
+        data_end = f"({self.anchor} + INTERVAL '1 day')"
+        current_end = f"LEAST(({end})::date, ({data_end})::date)"
+        elapsed = f"age({current_end}, ({start})::date)"
+        if compare_to == "previous_year":
+            previous_start = f"(({start})::date - INTERVAL '1 year')"
+            label = "the same period a year earlier"
+        else:
+            previous_start = f"(({start})::date - age(({end})::date, ({start})::date))"
+            label = "the period before"
+        self.window = DateWindow(previous_start, f"({previous_start} + {elapsed})", label)
+        return label
 
     def _period_floor(self, prefix: str = "") -> str | None:
         """Keep only periods inside the selected range after a lookback."""

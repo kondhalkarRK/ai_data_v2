@@ -126,6 +126,8 @@ class BiTurnRequest(StrictModel):
         "visualize",
         "rename",
         "filter",
+        # value = id of a saved Custom Report analysis to append as panel(s).
+        "add_analysis",
     ] = "ask"
     value: str | None = Field(default=None, max_length=160)
     report_filter: "BiReportFilter | None" = None

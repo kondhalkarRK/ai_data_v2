@@ -26,6 +26,13 @@ export function BuilderModes({ pack }: { pack: SemanticPackResponse }) {
 function AutomotiveModes({ pack, askbi = false }: { pack: SemanticPackResponse; askbi?: boolean }) {
   const [mode, setMode] = React.useState<"custom" | "auto">("custom");
   const [visited, setVisited] = React.useState(false);
+  // A Custom analysis on its way into the Auto Report; the nonce lets the same one be sent twice.
+  const [incoming, setIncoming] = React.useState<{ analysisId: string; nonce: number } | null>(null);
+  const sendToReport = React.useCallback((analysisId: string) => {
+    setIncoming({ analysisId, nonce: Date.now() });
+    setMode("auto");
+    setVisited(true);
+  }, []);
   const requestedAuto = React.useSyncExternalStore(
     () => () => {},
     () => askbi && (new URLSearchParams(window.location.search).has("askbiReport") || new URLSearchParams(window.location.search).get("mode") === "auto"),
@@ -36,7 +43,7 @@ function AutomotiveModes({ pack, askbi = false }: { pack: SemanticPackResponse; 
     <div role="group" aria-label="Analytics Builder mode" className="inline-flex rounded-xl border border-border bg-surface-raised p-1">
       {(["custom", "auto"] as const).map((value) => <button key={value} type="button" aria-pressed={activeMode === value} onClick={() => { setMode(value); setVisited(true); }} className={`rounded-lg px-5 py-2 text-sm font-medium focus-visible:outline-ring ${activeMode === value ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}>{value === "auto" ? askbi ? "Auto Report · AskBI" : "Auto · AskWiz" : askbi ? "Custom Report" : "Custom"}</button>)}
     </div>
-    <div hidden={activeMode !== "custom"}><AnalyticsBuilderShell pack={pack} /></div>
-    {visited || requestedAuto ? <div hidden={activeMode !== "auto"}>{askbi ? <AskBI /> : <AskWiz />}</div> : null}
+    <div hidden={activeMode !== "custom"}><AnalyticsBuilderShell pack={pack} onSendToReport={askbi ? sendToReport : undefined} /></div>
+    {visited || requestedAuto ? <div hidden={activeMode !== "auto"}>{askbi ? <AskBI incoming={incoming} /> : <AskWiz />}</div> : null}
   </div>;
 }

@@ -3,6 +3,9 @@
 import type {
   AnalyticsAnalysisKind,
   AnalyticsCapabilities,
+  AnalyticsCompareTo,
+  AnalyticsComparison,
+  AnalyticsValueFilter,
   AnalyticsFilterSpec,
   AnalyticsFix,
   AnalyticsIssue,
@@ -24,6 +27,11 @@ import {
   Download,
   Filter,
   Gauge,
+  GitCompareArrows,
+  Link2,
+  Redo2,
+  Send,
+  Undo2,
   Grid3x3,
   Info,
   Layers,
@@ -131,6 +139,99 @@ function specKey(spec: AnalyticsSpec): string {
   return JSON.stringify({ ...spec, viz: undefined });
 }
 
+const HISTORY_LIMIT = 30;
+const TIME_DIMENSIONS = new Set(["month", "quarter", "year"]);
+/** Analyses the API can add previous-period values to (see runner COMPARABLE_ANALYSES). */
+export const COMPARABLE_ANALYSES = new Set<AnalyticsAnalysisKind>(["basic", "breakdown", "comparison", "top_n", "bottom_n"]);
+const COMPARE_OPTIONS: Array<{ id: AnalyticsCompareTo; label: string }> = [
+  { id: "previous_period", label: "vs period before" },
+  { id: "previous_year", label: "vs same period last year" },
+];
+const VALUE_OPERATORS: Array<AnalyticsValueFilter["operator"]> = [">", ">=", "<", "<="];
+
+/** Why "Compare" can't apply to this selection, or null when it can. */
+export function comparisonBlocker(spec: AnalyticsSpec, caps: AnalyticsCapabilities | undefined): string | null {
+  // Growth contribution compares two periods itself; the choice sets its base period.
+  if (spec.analysis === "growth_contribution") return null;
+  if (!COMPARABLE_ANALYSES.has(spec.analysis)) {
+    return "Comparison works with Standard, Comparison and Top/Bottom N. For trends use YoY or period growth.";
+  }
+  const timeDims = new Set([...TIME_DIMENSIONS, ...(caps?.dimensions ?? []).filter((d) => d.time).map((d) => d.id)]);
+  if (spec.dimensions.some((d) => timeDims.has(d))) {
+    return "Remove the time breakdown to compare periods; for trends use YoY or period growth.";
+  }
+  if (!spec.datePreset || (spec.datePreset === "custom" && !(spec.dateFrom && spec.dateTo))) {
+    return "Pick a date range to compare it with an earlier one.";
+  }
+  return null;
+}
+
+/** The next level to drill into from the result's first category, from the pack hierarchy. */
+export function drillStep(
+  spec: AnalyticsSpec | null,
+  caps: AnalyticsCapabilities | undefined,
+): { from: string; to: string; domain: string; fromLabel: string; toLabel: string } | null {
+  if (!spec || !caps) return null;
+  const from = spec.dimensions.find((id) => !caps.dimensions.find((d) => d.id === id)?.time && !TIME_DIMENSIONS.has(id));
+  const source = caps.dimensions.find((d) => d.id === from);
+  const target = caps.dimensions.find((d) => d.id === source?.drillTo);
+  if (!from || !source?.filterDomain || !target || spec.dimensions.includes(target.id)) return null;
+  return { from, to: target.id, domain: source.filterDomain, fromLabel: source.label, toLabel: target.label };
+}
+
+const URL_PARAM = "analysis";
+
+function toBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(value: string): string {
+  const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
+  return new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+}
+
+/** Only what differs from an empty builder, so links stay short. */
+export function encodeSpec(spec: AnalyticsSpec): string {
+  const compact = Object.fromEntries(
+    Object.entries(spec).filter(([key, value]) => {
+      const empty = (EMPTY_SPEC as unknown as Record<string, unknown>)[key];
+      return JSON.stringify(value) !== JSON.stringify(empty) && value != null;
+    }),
+  );
+  return toBase64Url(JSON.stringify(compact));
+}
+
+export function decodeSpec(value: string): Partial<AnalyticsSpec> | null {
+  try {
+    const parsed: unknown = JSON.parse(fromBase64Url(value));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const candidate = parsed as Partial<AnalyticsSpec>;
+    const strings = (list: unknown) => Array.isArray(list) && list.every((item) => typeof item === "string");
+    if (candidate.metrics !== undefined && !strings(candidate.metrics)) return null;
+    if (candidate.dimensions !== undefined && !strings(candidate.dimensions)) return null;
+    if (candidate.filters !== undefined && !Array.isArray(candidate.filters)) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function readSpecFromUrl(): Partial<AnalyticsSpec> | null {
+  const value = new URLSearchParams(window.location.search).get(URL_PARAM);
+  return value ? decodeSpec(value) : null;
+}
+
+/** Keep the current selection in the address bar so it can be shared or reopened. */
+function writeSpecToUrl(spec: AnalyticsSpec | null) {
+  const url = new URL(window.location.href);
+  if (spec && spec.metrics.length) url.searchParams.set(URL_PARAM, encodeSpec(spec));
+  else url.searchParams.delete(URL_PARAM);
+  if (url.href !== window.location.href) window.history.replaceState(null, "", url);
+}
+
 function startersFor(caps: AnalyticsCapabilities | undefined): Array<{ label: string; spec: AnalyticsSpec }> {
   if (!caps) return [];
   const has = (id: string) => caps.metrics.some((m) => m.id === id && m.supported);
@@ -172,9 +273,27 @@ function issuesFromError(err: unknown): { issues: AnalyticsIssue[]; suggestions:
   };
 }
 
-export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) {
+export function AnalyticsBuilderShell({
+  pack,
+  onSendToReport,
+}: {
+  pack: SemanticPackResponse;
+  /** Auto Report is available: add the saved analysis (by id) to the open report. */
+  onSendToReport?: (analysisId: string) => void;
+}) {
   const regionAccess = useRegionAccess();
-  const [spec, setSpec] = React.useState<AnalyticsSpec>(EMPTY_SPEC);
+  // A shared link (?analysis=…) opens with its selection. The builder mounts in the browser
+  // only (after the semantic pack loads), so reading the URL here is safe.
+  const [sharedSpec] = React.useState<AnalyticsSpec | null>(() => {
+    const shared = typeof window === "undefined" ? null : readSpecFromUrl();
+    return shared ? normalizeSpec(shared, EMPTY_SPEC) : null;
+  });
+  const [spec, setSpec] = React.useState<AnalyticsSpec>(sharedSpec ?? EMPTY_SPEC);
+  // Undo/redo of builder edits (not of runs): the selection before each change.
+  const [history, setHistory] = React.useState<{ past: AnalyticsSpec[]; future: AnalyticsSpec[] }>({
+    past: [],
+    future: [],
+  });
   const [aiPrompt, setAiPrompt] = React.useState("");
   const [sqlOpen, setSqlOpen] = React.useState(false);
   const [result, setResult] = React.useState<AnalyticsRunResponse | null>(null);
@@ -185,7 +304,7 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
   const [activeAnalysisId, setActiveAnalysisId] = React.useState<string | null>(null);
   const [saveTitle, setSaveTitle] = React.useState("");
   const [composerTab, setComposerTab] = React.useState<ComposerTab>("metrics");
-  const [showFilters, setShowFilters] = React.useState(false);
+  const [showFilters, setShowFilters] = React.useState(Boolean(sharedSpec?.filters.length || sharedSpec?.valueFilter));
   const [focusDomain, setFocusDomain] = React.useState<string | null>(null);
   // The spec that produced the result on screen, so edits after a run are visibly "not run yet".
   const [resultSpec, setResultSpec] = React.useState<AnalyticsSpec | null>(null);
@@ -269,10 +388,34 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
     const firstCategory = spec.dimensions.find((id) => !["month", "quarter", "year"].includes(id));
     return caps?.dimensions.find((d) => d.id === firstCategory)?.filterDomain ?? null;
   }, [caps, spec.dimensions]);
+  // Click a bar or row: keep that value as a filter and split by the next hierarchy level.
+  const drill = React.useMemo(() => drillStep(resultSpec, caps), [resultSpec, caps]);
+  const compareBlocker = comparisonBlocker(spec, caps);
 
   function showFlash(message: string) {
     setFlash(message);
     window.setTimeout(() => setFlash(null), 2600);
+  }
+
+  /** Every builder change goes through here so it can be undone. */
+  function commit(next: AnalyticsSpec) {
+    if (JSON.stringify(next) === JSON.stringify(spec)) return;
+    setHistory((h) => ({ past: [...h.past, spec].slice(-HISTORY_LIMIT), future: [] }));
+    setSpec(next);
+  }
+
+  function undo() {
+    const previous = history.past.at(-1);
+    if (!previous) return;
+    setHistory((h) => ({ past: h.past.slice(0, -1), future: [spec, ...h.future].slice(0, HISTORY_LIMIT) }));
+    setSpec(previous);
+  }
+
+  function redo() {
+    const next = history.future[0];
+    if (!next) return;
+    setHistory((h) => ({ past: [...h.past, spec].slice(-HISTORY_LIMIT), future: h.future.slice(1) }));
+    setSpec(next);
   }
 
   const executeSpec = React.useCallback(
@@ -284,6 +427,7 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
         setResult(payload);
         setResultSpec(next);
         setPreviewTab(next.viz === "table" || payload.recommendedViz === "table" ? "table" : "chart");
+        writeSpecToUrl(next);
       } catch (err) {
         setResult(null);
         setResultSpec(null);
@@ -306,7 +450,49 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
   function update(next: AnalyticsSpec | ((prev: AnalyticsSpec) => AnalyticsSpec)) {
     setError(null);
     setErrorSuggestions([]);
-    setSpec(next);
+    commit(typeof next === "function" ? next(spec) : next);
+  }
+
+  // Open a shared link: the selection (read into the initial state) runs once options load.
+  const openedFromUrl = React.useRef(false);
+  React.useEffect(() => {
+    if (openedFromUrl.current || !caps || !sharedSpec?.metrics.length) return;
+    const timer = window.setTimeout(() => {
+      openedFromUrl.current = true;
+      void executeSpec(sharedSpec);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [caps, executeSpec, sharedSpec]);
+
+  async function copyLink() {
+    writeSpecToUrl(spec);
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      showFlash("Link copied. It opens this selection for anyone with access to the data.");
+    } catch {
+      showFlash("Copy failed. The link is in the address bar.");
+    }
+  }
+
+  async function drillInto(value: string) {
+    if (!drill || !resultSpec) return;
+    const next: AnalyticsSpec = {
+      ...resultSpec,
+      viz: spec.viz,
+      dimensions: resultSpec.dimensions.map((d) => (d === drill.from ? drill.to : d)),
+      filters: [
+        ...resultSpec.filters.filter((f) => f.domain !== drill.domain),
+        { domain: drill.domain, values: [value], operator: "=" },
+      ],
+    };
+    commit(next);
+    showFlash(`${drill.fromLabel}: ${value} → by ${drill.toLabel}. Undo goes back.`);
+    await executeSpec(next);
+  }
+
+  function onResultPick(value: string) {
+    if (drill) void drillInto(value);
+    else void applyResultFilter(value);
   }
 
   function handleFix(fix: AnalyticsFix) {
@@ -330,7 +516,8 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
   }
 
   function handleResetBuilder() {
-    setSpec({ ...EMPTY_SPEC });
+    commit({ ...EMPTY_SPEC });
+    writeSpecToUrl(null);
     setResult(null);
     setResultSpec(null);
     setAiReading(null);
@@ -352,7 +539,7 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
       const prompt = aiPrompt.trim();
       const response = await assist.mutateAsync(prompt);
       const next = normalizeSpec({ ...response.spec, viz: "auto" }, EMPTY_SPEC);
-      setSpec(next);
+      commit(next);
       setAiReading({ prompt, explanation: response.explanation, spec: next });
       if (next.metrics.length) await executeSpec(next);
     } catch (err) {
@@ -382,11 +569,13 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
     });
   }
 
-  function upsertFilter(domain: string, values: string[]) {
+  function upsertFilter(domain: string, values: string[], operator?: string) {
     update((prev) => {
+      const current = prev.filters.find((f) => f.domain === domain);
       const rest = prev.filters.filter((f) => f.domain !== domain);
+      const op = operator ?? current?.operator ?? "=";
       const filters: AnalyticsFilterSpec[] =
-        values.length > 0 ? [...rest, { domain, values, operator: "=" }] : rest;
+        values.length > 0 ? [...rest, { domain, values, operator: op }] : rest;
       return { ...prev, filters };
     });
   }
@@ -402,38 +591,46 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
         { domain: resultFilterDomain, values, operator: "=" },
       ],
     };
-    setSpec(next);
+    commit(next);
     await executeSpec(next);
   }
 
   async function applySuggestion(suggestion: AnalyticsSuggestion) {
     const next = normalizeSpec({ ...suggestion.spec, viz: "auto" }, EMPTY_SPEC);
-    setSpec(next);
+    commit(next);
     setActiveAnalysisId(null);
     await executeSpec(next);
   }
 
-  async function handleSave() {
+  async function handleSave(quiet = false): Promise<string | null> {
     const title = saveTitle.trim() || result?.title || "Untitled analysis";
     try {
       if (activeAnalysisId) {
         await mutations.update.mutateAsync({ id: activeAnalysisId, title, spec, sqlSnapshot: result?.sql ?? null, viz: spec.viz });
-        showFlash("Analysis updated");
-      } else {
-        const created = await mutations.create.mutateAsync({ title, spec, sqlSnapshot: result?.sql ?? null, viz: spec.viz });
-        setActiveAnalysisId(created.id);
-        setSaveTitle(created.title);
-        showFlash("Analysis saved");
+        if (!quiet) showFlash("Analysis updated");
+        return activeAnalysisId;
       }
+      const created = await mutations.create.mutateAsync({ title, spec, sqlSnapshot: result?.sql ?? null, viz: spec.viz });
+      setActiveAnalysisId(created.id);
+      setSaveTitle(created.title);
+      if (!quiet) showFlash("Analysis saved");
+      return created.id;
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not save analysis.");
+      return null;
     }
+  }
+
+  async function sendToReport() {
+    if (!onSendToReport || !result || stale) return;
+    const id = await handleSave(true);
+    if (id) onSendToReport(id);
   }
 
   async function loadSaved(item: SavedAnalysis) {
     const next = normalizeSpec(item.spec as Partial<AnalyticsSpec>, EMPTY_SPEC);
-    setSpec(next);
-    setShowFilters(Boolean(next.filters.length));
+    commit(next);
+    setShowFilters(Boolean(next.filters.length || next.valueFilter));
     setActiveAnalysisId(item.id);
     setSaveTitle(item.title);
     showFlash(`Loaded “${item.title}”`);
@@ -698,15 +895,48 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                   ))}
                 </select>
               </label>
+              <label className="flex items-center gap-2 text-[11px] text-muted-foreground" title={compareBlocker ?? "Adds the earlier period's value and the change to every row"}>
+                <GitCompareArrows className="size-3.5 shrink-0" />
+                <span className="sr-only">Compare with</span>
+                <select
+                  className="h-10 rounded-[var(--radius-control)] border border-border bg-background px-2 text-sm text-foreground disabled:opacity-50"
+                  value={compareBlocker ? "" : (spec.compareTo ?? "")}
+                  disabled={Boolean(compareBlocker)}
+                  onChange={(event) => update((prev) => ({ ...prev, compareTo: (event.target.value || null) as AnalyticsCompareTo | null }))}
+                  aria-label="Compare with"
+                >
+                  <option value="">No comparison</option>
+                  {COMPARE_OPTIONS.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <Button type="button" variant="secondary" className="h-10" onClick={() => setShowFilters((open) => !open)}>
                 <Filter className="size-3.5" />
-                {showFilters ? "Hide Filters" : spec.filters.length ? `Filters (${spec.filters.length})` : "Show Filters"}
+                {showFilters
+                  ? "Hide Filters"
+                  : spec.filters.length + (spec.valueFilter ? 1 : 0)
+                    ? `Filters (${spec.filters.length + (spec.valueFilter ? 1 : 0)})`
+                    : "Show Filters"}
               </Button>
+              <div className="flex items-center" role="group" aria-label="Edit history">
+                <Button type="button" variant="ghost" className="h-10 px-2.5" disabled={!history.past.length} onClick={undo} title="Undo the last change" aria-label="Undo">
+                  <Undo2 className="size-4" />
+                </Button>
+                <Button type="button" variant="ghost" className="h-10 px-2.5" disabled={!history.future.length} onClick={redo} title="Redo" aria-label="Redo">
+                  <Redo2 className="size-4" />
+                </Button>
+              </div>
               <Button type="button" variant="ghost" className="h-10" onClick={handleResetBuilder}>
                 <RotateCcw className="size-3.5" />
                 Clear
               </Button>
             </div>
+            {spec.compareTo && compareBlocker ? (
+              <p className="mt-2 text-[11px] text-muted-foreground">Comparison is off for this selection: {compareBlocker}</p>
+            ) : null}
             {spec.datePreset && spec.datePreset !== "custom" && caps?.dataAsOf ? (
               <p className="mt-2 text-[11px] text-muted-foreground">
                 Relative ranges count back from the latest loaded data ({caps.dataAsOf}), not today.
@@ -751,6 +981,15 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                   focusDomain={focusDomain}
                   onChange={upsertFilter}
                 />
+                <ValueFilterRow
+                  // Reset the draft when the applied threshold changes (undo, load, clear).
+                  key={JSON.stringify(spec.valueFilter ?? null)}
+                  metricLabel={spec.metrics[0] ? (metricLabels[spec.metrics[0]] ?? prettyLabel(spec.metrics[0])) : null}
+                  metricFormat={caps?.metrics.find((m) => m.id === spec.metrics[0])?.format}
+                  hasBreakdown={spec.dimensions.length > 0}
+                  value={spec.valueFilter ?? null}
+                  onChange={(valueFilter) => update((prev) => ({ ...prev, valueFilter }))}
+                />
               </div>
             ) : null}
           </ModulePanel>
@@ -768,7 +1007,16 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                 <SummaryChip label="Date" value={dateLabel || "All dates"} />
                 <SummaryChip
                   label="Filters"
-                  value={spec.filters.map((item) => `${filterLabel(item.domain)}: ${item.values.join(", ")}`).join(" · ") || "None"}
+                  value={
+                    [
+                      ...spec.filters.map(
+                        (item) => `${filterLabel(item.domain)}${isExcluded(item.operator) ? " is not" : ":"} ${item.values.join(", ")}`,
+                      ),
+                      ...(spec.valueFilter && spec.metrics[0]
+                        ? [`${metricLabels[spec.metrics[0]] ?? prettyLabel(spec.metrics[0])} ${spec.valueFilter.operator} ${spec.valueFilter.value.toLocaleString("en-IN")}`]
+                        : []),
+                    ].join(" · ") || "None"
+                  }
                 />
               </div>
             </div>
@@ -818,6 +1066,9 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                       showFlash("Duplicated");
                     });
                   }}
+                  onCopyLink={spec.metrics.length ? () => void copyLink() : undefined}
+                  onSendToReport={onSendToReport ? () => void sendToReport() : undefined}
+                  sendBlocker={!result ? "Run the analysis first" : stale ? "Run the analysis to update it first" : null}
                   canDelete={Boolean(activeAnalysisId)}
                   deleteName={saveTitle || result?.title || "this analysis"}
                   onDelete={() => {
@@ -856,7 +1107,9 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                         className="rounded-full bg-info/15 px-2 py-0.5 text-[10px] font-medium"
                         onClick={() => upsertFilter(filt.domain, filt.values.filter((entry) => entry !== value))}
                       >
-                        {filterLabel(filt.domain)}: {value} ×
+                        {filterLabel(filt.domain)}
+                        {isExcluded(filt.operator) ? " is not " : ": "}
+                        {value} ×
                       </button>
                     )),
                   )}
@@ -952,8 +1205,15 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                     result={result}
                     viz={spec.viz === "auto" ? effectiveViz : spec.viz}
                     tab={previewTab}
-                    filterLabel={resultFilterDomain}
-                    onFilterValue={resultFilterDomain ? (value) => void applyResultFilter(value) : undefined}
+                    filterLabel={drill ? drill.fromLabel : resultFilterDomain ? filterLabel(resultFilterDomain) : null}
+                    onFilterValue={drill || resultFilterDomain ? onResultPick : undefined}
+                    pickHint={
+                      drill
+                        ? `Click a ${drill.fromLabel.toLowerCase()} to see it by ${drill.toLabel.toLowerCase()}. Undo goes back.`
+                        : resultFilterDomain
+                          ? `Click a ${filterLabel(resultFilterDomain).toLowerCase()} to focus on it and re-run.`
+                          : undefined
+                    }
                     totalColumns={totalColumns}
                   />
                 ) : null}
@@ -1357,7 +1617,7 @@ function FilterBuilder({
   domains: Array<{ id: string; label: string }>;
   filters: AnalyticsFilterSpec[];
   focusDomain: string | null;
-  onChange: (domain: string, values: string[]) => void;
+  onChange: (domain: string, values: string[], operator?: string) => void;
 }) {
   const [draftDomain, setDraftDomain] = React.useState(focusDomain ?? "");
   const extra =
@@ -1383,6 +1643,10 @@ function FilterBuilder({
           domainLabel={row.domain ? labelFor(row.domain) : ""}
           selected={row.values}
           filters={filters}
+          excluded={isExcluded(filters.find((f) => f.domain === row.domain)?.operator)}
+          onExcludedChange={(exclude) => {
+            if (row.domain && row.values.length) onChange(row.domain, row.values, exclude ? "!=" : "=");
+          }}
           onDomainChange={(next) => setRowDomain(row.domain, next)}
           onValuesChange={(values) => {
             if (row.domain) onChange(row.domain, values);
@@ -1418,6 +1682,8 @@ function FilterRow({
   domainLabel,
   selected,
   filters,
+  excluded,
+  onExcludedChange,
   onDomainChange,
   onValuesChange,
   onRemove,
@@ -1427,6 +1693,8 @@ function FilterRow({
   domainLabel: string;
   selected: string[];
   filters: AnalyticsFilterSpec[];
+  excluded: boolean;
+  onExcludedChange: (exclude: boolean) => void;
   onDomainChange: (domain: string) => void;
   onValuesChange: (values: string[]) => void;
   onRemove?: () => void;
@@ -1447,7 +1715,7 @@ function FilterRow({
   });
 
   return (
-    <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto]">
+    <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1.4fr)_auto]">
       <SearchableMenu
         label="Filter field"
         placeholder="Search fields…"
@@ -1469,6 +1737,20 @@ function FilterRow({
           </button>
         ))}
       </SearchableMenu>
+      <label className="text-[11px] text-muted-foreground">
+        <span className="mb-1 block">Match</span>
+        <select
+          className="h-10 rounded-[var(--radius-control)] border border-border bg-background px-2 text-sm text-foreground disabled:opacity-50"
+          value={excluded ? "exclude" : "include"}
+          disabled={!domain || !selected.length}
+          title={!selected.length ? "Pick values first" : undefined}
+          onChange={(event) => onExcludedChange(event.target.value === "exclude")}
+          aria-label={`${domainLabel || "Filter"} match`}
+        >
+          <option value="include">is</option>
+          <option value="exclude">is not</option>
+        </select>
+      </label>
       <SearchableMenu
         label="Values"
         placeholder={domain ? `Search ${domainLabel}…` : "Select a field first"}
@@ -1519,6 +1801,76 @@ function FilterRow({
       ) : (
         <span className="hidden md:block" />
       )}
+    </div>
+  );
+}
+
+export function isExcluded(operator: string | undefined): boolean {
+  return ["!=", "<>", "not_in", "NOT IN"].includes((operator ?? "=").trim());
+}
+
+/** "Only show groups where <metric> > N": a threshold on the primary metric (SQL HAVING). */
+function ValueFilterRow({
+  metricLabel,
+  metricFormat,
+  hasBreakdown,
+  value,
+  onChange,
+}: {
+  metricLabel: string | null;
+  metricFormat?: string;
+  hasBreakdown: boolean;
+  value: AnalyticsValueFilter | null;
+  onChange: (value: AnalyticsValueFilter | null) => void;
+}) {
+  const [draft, setDraft] = React.useState(value ? String(value.value) : "");
+  const [operator, setOperator] = React.useState<AnalyticsValueFilter["operator"]>(value?.operator ?? ">");
+  if (!metricLabel) return null;
+  const number = Number(draft);
+  const valid = draft.trim() !== "" && Number.isFinite(number);
+  const preview = valid ? formatCell(number, metricFormat === "currency" ? "revenue" : "value", metricFormat) : null;
+  return (
+    <div className="mt-3 border-t border-border/50 pt-3">
+      <p className="mb-1 text-[11px] text-muted-foreground">
+        {hasBreakdown ? "Only show groups where" : "Only show the total if"} {metricLabel.toLowerCase()} is
+      </p>
+      <form
+        className="flex flex-wrap items-center gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (valid) onChange({ operator, value: number });
+        }}
+      >
+        <select
+          aria-label="Threshold comparison"
+          className="h-9 rounded-[var(--radius-control)] border border-border bg-background px-2 text-sm"
+          value={operator}
+          onChange={(event) => setOperator(event.target.value as AnalyticsValueFilter["operator"])}
+        >
+          {VALUE_OPERATORS.map((op) => (
+            <option key={op} value={op}>
+              {{ ">": "above", ">=": "at least", "<": "below", "<=": "at most" }[op]}
+            </option>
+          ))}
+        </select>
+        <Input
+          aria-label="Threshold value"
+          inputMode="decimal"
+          className="h-9 w-40 text-sm"
+          placeholder={metricFormat === "currency" ? "e.g. 1000000000" : "e.g. 100"}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+        <Button type="submit" size="sm" variant="secondary" disabled={!valid}>
+          Apply
+        </Button>
+        {value ? (
+          <Button type="button" size="sm" variant="ghost" onClick={() => onChange(null)}>
+            Remove
+          </Button>
+        ) : null}
+        {preview ? <span className="text-[11px] text-muted-foreground">= {preview}</span> : null}
+      </form>
     </div>
   );
 }
@@ -1578,6 +1930,7 @@ export function ResultPreview({
   tab,
   filterLabel,
   onFilterValue,
+  pickHint,
   totalColumns,
 }: {
   result: AnalyticsRunResponse;
@@ -1585,19 +1938,19 @@ export function ResultPreview({
   tab: "chart" | "table" | "narration";
   filterLabel: string | null;
   onFilterValue?: (value: string) => void;
+  /** What clicking a bar or row does (drill down or focus). */
+  pickHint?: string;
   /** Additive metric columns that may be summed into a Total row. */
   totalColumns?: Set<string>;
 }) {
   const [insightDepth, setInsightDepth] = React.useState<InsightDepth>("executive");
   const [sort, setSort] = React.useState<{ column: string; desc: boolean } | null>(null);
   const sortedRows = React.useMemo(() => sortRows(result.rows, sort), [result.rows, sort]);
-  const totals = React.useMemo(() => {
-    const columns = result.columns.filter((c) => totalColumns?.has(c));
-    if (!columns.length || result.rows.length < 2) return null;
-    return Object.fromEntries(
-      columns.map((c) => [c, result.rows.reduce((sum, row) => sum + (typeof row[c] === "number" ? (row[c] as number) : 0), 0)]),
-    );
-  }, [result.columns, result.rows, totalColumns]);
+  const comparison = (result.meta?.comparison ?? null) as AnalyticsComparison | null;
+  const totals = React.useMemo(
+    () => totalsRow(result.columns, result.rows, totalColumns, comparison),
+    [result.columns, result.rows, totalColumns, comparison],
+  );
   const meta = result.meta ?? {};
   const metricFormat = typeof meta.metricFormat === "string" ? meta.metricFormat : undefined;
   const notes = Array.isArray(meta.notes) ? (meta.notes as string[]) : [];
@@ -1640,6 +1993,11 @@ export function ResultPreview({
 
   const footer = (
     <>
+      {comparison ? (
+        <p className="mt-2 text-[11px] text-muted-foreground">
+          Compared with {comparison.label}: same filters, the same number of days, ending at the same point in the period.
+        </p>
+      ) : null}
       {narration ? <InsightCard narration={narration} /> : null}
       {[...warnings, ...notes].length ? (
         <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
@@ -1664,6 +2022,14 @@ export function ResultPreview({
             <p className="mt-2 text-4xl font-semibold tracking-tight tabular-nums">
               {formatCell(result.rows[0]?.[key], key, metricFormat)}
             </p>
+            {comparison ? (
+              <p className="mt-2 flex items-center gap-2 text-sm">
+                <ChangeBadge value={comparison.changePct} />
+                <span className="text-muted-foreground">
+                  vs {formatCell(comparison.previous, key, metricFormat)} in {comparison.label}
+                </span>
+              </p>
+            ) : null}
           </div>
           {footer}
         </div>
@@ -1717,11 +2083,15 @@ export function ResultPreview({
                     const raw = labelCol ? row[labelCol] : null;
                     if (onFilterValue && raw != null && String(raw)) onFilterValue(String(raw));
                   }}
-                  title={onFilterValue && filterLabel ? `Filter ${filterLabel} to this value` : undefined}
+                  title={onFilterValue && pickHint ? pickHint : undefined}
                 >
                   {result.columns.map((column) => (
                     <td key={column} className="whitespace-nowrap border-b border-border/40 px-3 py-1.5 tabular-nums">
-                      {formatCell(row[column], column, metricFormat)}
+                      {comparison && column === comparison.changeColumn ? (
+                        <ChangeBadge value={typeof row[column] === "number" ? (row[column] as number) : null} />
+                      ) : (
+                        formatCell(row[column], column, metricFormat)
+                      )}
                     </td>
                   ))}
                 </tr>
@@ -1732,7 +2102,9 @@ export function ResultPreview({
                 <tr className="font-semibold">
                   {result.columns.map((column, index) => (
                     <td key={column} className="whitespace-nowrap border-t border-border px-3 py-2 tabular-nums">
-                      {column in totals
+                      {comparison && column === comparison.changeColumn && column in totals ? (
+                        <ChangeBadge value={totals[column] ?? null} />
+                      ) : column in totals
                         ? formatCell(totals[column], column, metricFormat)
                         : index === 0
                           ? meta.truncated || LIMITED_ANALYSES.has(meta.analysis as AnalyticsAnalysisKind)
@@ -1745,9 +2117,7 @@ export function ResultPreview({
               </tfoot>
             ) : null}
           </table>
-          {onFilterValue && filterLabel ? (
-            <p className="px-3 py-2 text-[10px] text-muted-foreground">Click a row to focus on that {filterLabel} and re-run.</p>
-          ) : null}
+          {onFilterValue && pickHint ? <p className="px-3 py-2 text-[10px] text-muted-foreground">{pickHint}</p> : null}
         </div>
         {footer}
       </div>
@@ -1777,12 +2147,64 @@ export function ResultPreview({
         yKey={chart.y}
         series={chart.series ?? []}
         initialType={chartType}
+        onPointClick={
+          onFilterValue
+            ? (row) => {
+                const raw = row[chart.x];
+                if (raw != null && String(raw)) onFilterValue(String(raw));
+              }
+            : undefined
+        }
+        pointClickLabel={pickHint}
         hideTypeSelect
         className={cn("w-full", chartType === "pie" && "max-w-xl")}
       />
       {chart.note ? <p className="mt-1 text-[11px] text-muted-foreground">{chart.note}</p> : null}
       {footer}
     </div>
+  );
+}
+
+/**
+ * Sums of additive metric columns; with a comparison, the previous column is summed too
+ * and the total's change is recomputed from the two sums (never a sum of percentages).
+ */
+export function totalsRow(
+  columns: string[],
+  rows: Array<Record<string, unknown>>,
+  totalColumns: Set<string> | undefined,
+  comparison: AnalyticsComparison | null,
+): Record<string, number | null> | null {
+  const summed = columns.filter((c) => totalColumns?.has(c));
+  if (!summed.length || rows.length < 2) return null;
+  const sum = (column: string) =>
+    rows.reduce((total, row) => total + (typeof row[column] === "number" ? (row[column] as number) : 0), 0);
+  const totals: Record<string, number | null> = Object.fromEntries(summed.map((c) => [c, sum(c)]));
+  if (comparison && comparison.metricColumn in totals && columns.includes(comparison.previousColumn)) {
+    const current = totals[comparison.metricColumn] ?? 0;
+    // Rows without a previous value would understate the previous total; leave it blank then.
+    const complete = rows.every((row) => typeof row[comparison.previousColumn] === "number");
+    const previous = complete ? sum(comparison.previousColumn) : null;
+    totals[comparison.previousColumn] = previous;
+    totals[comparison.changeColumn] = previous ? Math.round((10000 * (current - previous)) / Math.abs(previous)) / 100 : null;
+  }
+  return totals;
+}
+
+function ChangeBadge({ value }: { value: number | null }) {
+  if (value == null || !Number.isFinite(value)) return <span className="text-muted-foreground">—</span>;
+  const up = value > 0;
+  const flat = value === 0;
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums",
+        flat ? "bg-muted text-muted-foreground" : up ? "bg-success/15 text-success" : "bg-danger/15 text-danger",
+      )}
+    >
+      {flat ? "" : up ? "▲ " : "▼ "}
+      {Math.abs(value).toFixed(1)}%
+    </span>
   );
 }
 
@@ -1922,6 +2344,9 @@ function AnalysisActions({
   onSaveTitle,
   onSave,
   onDuplicate,
+  onCopyLink,
+  onSendToReport,
+  sendBlocker,
   canDelete,
   deleteName,
   onDelete,
@@ -1933,6 +2358,9 @@ function AnalysisActions({
   onSaveTitle: (value: string) => void;
   onSave: () => void;
   onDuplicate: () => void;
+  onCopyLink?: () => void;
+  onSendToReport?: () => void;
+  sendBlocker: string | null;
   canDelete: boolean;
   deleteName: string;
   onDelete: () => void;
@@ -1997,6 +2425,25 @@ function AnalysisActions({
         <Download className="size-3.5" />
         CSV
       </Button>
+      {onCopyLink ? (
+        <Button type="button" size="sm" variant="ghost" onClick={onCopyLink} title="Copy a link that reopens this selection">
+          <Link2 className="size-3.5" />
+          Link
+        </Button>
+      ) : null}
+      {onSendToReport ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          disabled={Boolean(sendBlocker) || saving}
+          title={sendBlocker ?? "Saves this analysis and adds it to the open Auto Report (or starts one)"}
+          onClick={onSendToReport}
+        >
+          <Send className="size-3.5" />
+          Add to report
+        </Button>
+      ) : null}
     </div>
   );
 }

@@ -29,6 +29,8 @@ export const EMPTY_SPEC: AnalyticsSpec = {
   dateTo: null,
   rankMethod: "rank",
   window: 3,
+  compareTo: null,
+  valueFilter: null,
 };
 
 export function useAnalyticsCapabilities() {

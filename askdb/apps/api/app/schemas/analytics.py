@@ -53,7 +53,19 @@ RankMethod = Literal["rank", "dense_rank", "row_number"]
 class AnalyticsFilterSpec(ApiModel):
     domain: str = Field(description="Value-domain or dimension key, e.g. region, car_type")
     values: list[str] = Field(default_factory=list)
+    # "=" keeps the listed values; "!=" excludes them. Anything else is treated as "=".
     operator: str = "="
+
+    @property
+    def excludes(self) -> bool:
+        return self.operator.strip() in {"!=", "<>", "not_in", "NOT IN"}
+
+
+class AnalyticsValueFilter(ApiModel):
+    """Keep only groups whose primary metric passes a threshold (SQL HAVING)."""
+
+    operator: Literal[">", ">=", "<", "<="]
+    value: float = Field(allow_inf_nan=False)
 
 
 class AnalyticsSpec(ApiModel):
@@ -83,7 +95,10 @@ class AnalyticsSpec(ApiModel):
     rank_method: RankMethod = "rank"
     # Growth contribution base: the period just before, or the same period a year earlier.
     # None = same period last year for year-scoped ranges, otherwise the period just before.
+    # For totals and breakdowns (basic, top/bottom N) a value adds previous-period values and
+    # the change to each row (meta.comparison).
     compare_to: Literal["previous_period", "previous_year"] | None = None
+    value_filter: AnalyticsValueFilter | None = None
     window: int = Field(default=3, ge=2, le=24, description="Moving-average periods")
     # Divergence: the required direction of each metric, in order ("up", "down", "flat").
     directions: list[Literal["up", "down", "flat"]] = Field(default_factory=list, max_length=4)
@@ -236,6 +251,8 @@ class DimensionCapability(ApiModel):
     group: str
     time: bool = False
     filter_domain: str | None = None
+    # Next level of the pack hierarchy this dimension belongs to (make → vehicle type → model).
+    drill_to: str | None = None
 
 
 class AnalysisCapability(ApiModel):

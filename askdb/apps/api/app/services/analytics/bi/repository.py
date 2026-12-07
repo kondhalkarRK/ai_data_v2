@@ -3,7 +3,7 @@
 import uuid
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import CursorResult
 
 from app.core.config import Industry
@@ -15,6 +15,7 @@ from app.schemas.askwiz import BoardDefinition
 from app.schemas.bi import BiCreate, BiPanel, BiPlan, BiReport, BiState
 from app.services.analytics.bi.planning import validate
 from app.services.analytics.catalog import Catalog
+from app.services.analytics.compiler import BuilderCompileError, spec_window
 from app.services.analytics.runner import AnalyticsService, catalog_for
 from app.services.executive.dashboard import semantic_revision
 from app.services.security.region_scope import RegionScope, load_region_scope
@@ -65,33 +66,83 @@ async def owned(base: AnalyticsService, report_id: uuid.UUID, scope: RegionScope
     return row
 
 
+async def exact_dates(base: AnalyticsService, spec: WorkspaceSpec, catalog: Catalog) -> None:
+    """Pin a relative range ("Last 12 months") to the dates it means today.
+
+    Reports keep exact dates (Refresh moves them). The range is read from the warehouse
+    through the user's scoped connection, the same anchor a Custom run uses.
+    """
+    if spec.date_preset == "custom":
+        return
+    if not spec.date_preset:
+        raise ValidationError("Pick a date range in Custom Report before adding it to a report.")
+    try:
+        window = spec_window(spec, catalog)
+    except BuilderCompileError as exc:
+        raise ValidationError("Choose a supported metric before adding it to a report.") from exc
+    if window is None or not window.start or not window.end:
+        raise ValidationError("This date range can't be pinned to exact dates; pick another.")
+    row = (
+        await base._analytics.execute(
+            text(f"SELECT ({window.start})::date, (({window.end})::date - 1)")
+        )
+    ).one()
+    spec.date_preset, spec.date_from, spec.date_to = "custom", row[0].isoformat(), row[1].isoformat()
+
+
+async def analysis_panels(
+    base: AnalyticsService, analysis_id: uuid.UUID | str, catalog: Catalog, *, prefix: str
+) -> tuple[str, list[BiPanel]]:
+    """A saved Custom analysis as report panels: one per metric, exact dates, no comparison."""
+    try:
+        key = uuid.UUID(str(analysis_id))
+    except ValueError as exc:
+        raise ValidationError("Choose a saved analysis to add.") from exc
+    analysis = await base._app.scalar(
+        select(SavedAnalysis).where(
+            SavedAnalysis.id == key,
+            SavedAnalysis.user_id == base._user.id,
+            SavedAnalysis.industry == "automotive",
+        )
+    )
+    if not analysis:
+        raise NotFoundError("Saved analysis not found.")
+    raw = dict(analysis.spec)
+    if any(str(f.get("operator", "=")).strip() not in {"=", "IN"} for f in raw.get("filters", [])):
+        raise ValidationError(
+            "Reports support 'is' filters only. Change 'is not' filters in Custom Report first."
+        )
+    raw.pop("compareTo", None)
+    raw.pop("compare_to", None)
+    spec = WorkspaceSpec.model_validate(raw)
+    await exact_dates(base, spec, catalog)
+    metrics = spec.metrics or []
+    panels = []
+    for index, metric in enumerate(metrics):
+        metric_spec = spec.model_copy(deep=True, update={"metrics": [metric]})
+        kind = "table" if spec.viz == "table" else "chart" if spec.dimensions else "kpi"
+        title = analysis.title if len(metrics) == 1 else f"{analysis.title} · {metric.replace('_', ' ')}"
+        panel = BiPanel(
+            id=f"{prefix}-{index + 1}" if len(metrics) > 1 else prefix,
+            title=title[:160],
+            spec=metric_spec,
+            kind=kind,
+            rationale="Added from Custom Report.",
+        )
+        if panel.kind == "kpi":
+            panel.spec.viz = "kpi"
+        panels.append(panel)
+    return analysis.title[:160], panels
+
+
 async def imported(base: AnalyticsService, body: BiCreate, scope: RegionScope) -> BiPlan | None:
     if not body.source:
         return None
     if body.source == "analysis":
-        analysis = await base._app.scalar(
-            select(SavedAnalysis).where(
-                SavedAnalysis.id == body.source_id,
-                SavedAnalysis.user_id == base._user.id,
-                SavedAnalysis.industry == "automotive",
-            )
-        )
-        if not analysis:
-            raise NotFoundError("Saved analysis not found.")
-        spec = WorkspaceSpec.model_validate(analysis.spec)
-        if spec.date_preset != "custom":
-            raise ValidationError(
-                "Open this Custom report and save exact dates before importing it into AskBI."
-            )
-        panel = BiPanel(
-            id="imported",
-            title=analysis.title[:160],
-            spec=spec,
-            kind="table" if spec.viz == "table" else "chart" if spec.dimensions else "kpi",
-        )
-        if panel.kind == "kpi":
-            panel.spec.viz = "kpi"
-        return BiPlan(title=analysis.title[:160], panels=[panel])
+        assert body.source_id is not None
+        catalog = await catalog_for(base._semantic, base._industry)
+        title, panels = await analysis_panels(base, body.source_id, catalog, prefix="imported")
+        return BiPlan(title=title, panels=panels[:6])
     if body.source == "workspace":
         workspace = await base._app.scalar(
             select(AnalyticsWorkspace).where(

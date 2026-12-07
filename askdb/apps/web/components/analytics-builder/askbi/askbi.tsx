@@ -15,7 +15,7 @@ import { createOutlookDraft, getOutlookToken, outlookConfigured, prepareOutlookA
 import { createReportSnapshot, copyReportImage, downloadReportImages } from "./report-export";
 import { reportReady, useAskBI } from "./use-askbi";
 
-export function AskBI() {
+export function AskBI({ incoming = null }: { incoming?: { analysisId: string; nonce: number } | null } = {}) {
   const bi = useAskBI();
   const region = useRegionAccess();
   const [question, setQuestion] = React.useState("");
@@ -56,6 +56,14 @@ export function AskBI() {
     const item = bi.saved.find(candidate => !candidate.source && candidate.id === id);
     if (item) { openedLink.current = true; void bi.open(item); }
   }, [bi]);
+  // "Add to report" from Custom Report: append to the open report, or start one from it.
+  const handledIncoming = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    if (!incoming || handledIncoming.current === incoming.nonce || !bi.capability?.enabled || bi.status) return;
+    handledIncoming.current = incoming.nonce;
+    if (bi.report?.state.plan) void bi.command("add_analysis", "", incoming.analysisId, null);
+    else void bi.open({ id: incoming.analysisId, title: "", source: "analysis" });
+  }, [incoming, bi]);
   async function draftInOutlook() {
     if (!bi.report || !plan || !reportRoot.current || !exportReady || exportLock.current || !outlookReady) return;
     exportLock.current = true;

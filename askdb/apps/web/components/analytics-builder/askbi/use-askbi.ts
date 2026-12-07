@@ -8,7 +8,7 @@ export const BI_ROOT = "/api/v1/analytics/bi";
 const options = { industry: "automotive" as const };
 type RunResult = { result: AnalyticsRunResponse; evidence: string; queryCount: number; elapsedMs: number };
 export type PanelResult = Partial<RunResult> & { scope?: string; resultSpec?: AnalyticsSpec; error?: string; loading?: boolean; revision?: number; loadedAt?: string };
-export type ReportAction = "ask" | "save" | "undo" | "refresh" | "remove" | "move_up" | "move_down" | "visualize" | "rename" | "filter";
+export type ReportAction = "ask" | "save" | "undo" | "refresh" | "remove" | "move_up" | "move_down" | "visualize" | "rename" | "filter" | "add_analysis";
 export type SavedOption = { id: string; title: string; source?: "analysis" | "board" | "workspace" };
 export type Capability = { enabled: boolean; engine: string; schemaVersion: number; advancedEnabled: boolean; migration: string };
 const failure = (error: unknown) => error instanceof ApiError ? `${error.message}${error.requestId && error.requestId !== "-" ? ` (reference ${error.requestId})` : ""}` : error instanceof Error ? error.message : "The request failed. Please retry.";
