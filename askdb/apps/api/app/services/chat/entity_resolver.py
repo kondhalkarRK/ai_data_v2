@@ -485,13 +485,19 @@ class EntityResolver:
     def _drop_generic_without_context(
         self, tokens: list[str], claimed: list[bool], out: Resolution
     ) -> None:
-        has_make = any(match.entry.key == "make" for match in out.matches)
+        # A word that is also plain English ("safari", "punch") is a car name when the question
+        # names a brand or another, unambiguous model ("XUV700 vs Safari").
+        has_car_context = any(
+            match.entry.key == "make"
+            or (match.entry.key == "model" and not self._is_generic(match.entry))
+            for match in out.matches
+        )
         kept: list[EntityMatch] = []
         for match in out.matches:
             if (
                 self._is_generic(match.entry)
                 and match.end - match.start == 1
-                and not has_make
+                and not has_car_context
                 and not (match.end < len(tokens) and tokens[match.end] in _MAKE_CUE)
             ):
                 claimed[match.start] = False
@@ -509,6 +515,9 @@ class EntityResolver:
             r"(?:sales|revenue|units|orders|volume|market\s+share|models?|cars?)\b",
             r"\bcompare\s+(\w+)\s+(?:and|with|vs|versus)\s+(\w+)",
             r"\b(\w+)\s+(?:vs|versus)\s+(\w+)",
+            # "... and show the comparison with Safari": the compared name must not vanish.
+            r"\b(?:comparison|compared?|comparing)\s+(?:it\s+|this\s+|that\s+)?"
+            r"(?:with|to|against|vs|versus)\s+(\w+)",
         )
         for pattern in patterns:
             for found in re.finditer(pattern, text):

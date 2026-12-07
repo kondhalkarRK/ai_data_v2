@@ -426,7 +426,8 @@ instead of again for each client.
 | **5. Answers + UX** | Clear, trusted answers | Facts + checked LLM narrative; editable interpretation chips; real streaming + working cancel; specific error messages | Number check never fails silently; user review of 30 answers |
 | **6. Multi-hop + why** | Deeper analysis | Planner (≤ 4 steps); driver analysis whose decompositions (volume × price, mix) are declared in the pack, not in code; target/forecast variance | Multi-step + why set ≥ 85% live |
 | **7. Learning loop** | Gets better with use | Verified questions stored per pack; feedback review; nightly eval of each pack's golden set | Weekly accuracy report from real usage |
-| **8. Hybrid RAG** | Documents + data | Document intent in the same decision; evidence-marked context | RAG checkpoint items closed |
+| **8. AI reads into a plan** | Free wording read reliably, compiler still writes SQL | See "Phase 8" below: AI → `AnalyticsSpec` JSON → code checks → compiler; staged behind `CHAT_AI_PLAN` | See the stage gates below |
+| **9. Hybrid RAG** | Documents + data | Document intent in the same decision; evidence-marked context | RAG checkpoint items closed |
 
 **Phase 4 scope set by the user (2026-12-05):** AI Chat only, automotive only. No changes to
 AskWiz, AskBI, or the shared `services/analytics/` catalog, compiler or runner. No insurance work.
@@ -617,6 +618,105 @@ Item (c) above is therefore dropped for now.
 - **Not covered:** insurance (out of scope) keeps the rewrite only.
 - Tests: `tests/unit/test_sql_security.py` (15). The full suite passes, and the golden set is
   60/60 (one earlier run had a single non-repeating miss).
+
+**Fixes 2026-12-07 (in the working tree, not yet committed):**
+- **The value list had not loaded since 14 Sep (commit `10c015a`).** Its SQL read `v.value` from
+  subqueries aliased `v0`, `v1`…, so every chat request logged "Value dictionary unavailable" and
+  matched names only from the pack's short word list. Fixed in `value_dictionary.py`
+  (`dictionary_sql`); 984 values now load. The golden set still passes 60/60 live.
+- **"XUV700 vs Safari" dropped Safari.** "safari" is in the pack's `generic_value_words` (also a
+  plain English word) and was only trusted next to a brand. A named, unambiguous model now also
+  counts. The word after "comparison with / compared to" is flagged when it matches nothing,
+  instead of vanishing. Before: ₹194.88 Cr for XUV700 alone, "High confidence". After: one bar
+  per model.
+- **Answer cache:** 24 hours (`QUERY_CACHE_TTL_SECONDS`, was a fixed 5 minutes; the setting
+  existed but was never read), up to 1,000 answers (`QUERY_CACHE_MAX_ENTRIES`). Still cleared
+  when the data's as-of date changes, on catalog refresh, admin clear and restart.
+- Tests: `tests/unit/test_value_dictionary_sql.py`. The full API suite passes.
+
+---
+
+### Phase 8 (proposed 2026-12-07): the AI reads the question into a plan
+
+**Status:** proposal only. No code has been written for it. Nothing changes for users until stage
+8A's numbers are reviewed and the user decides.
+
+#### Why, and why this is not a change of direction
+- Sections 1, 2 (principle 3) and 5.3 of this plan already chose this design: the language
+  model's job is understanding; it returns a structured plan; the compiler writes the SQL.
+- What was built: rules → plan → compiler (works, 60/60). What was not: **AI → plan**. Today's AI
+  step (`llm_assist.interpret_question`) returns a rewritten *sentence*, which the rules re-read.
+  So when the rules cannot read a wording, the AI's rewrite often hits the same wall.
+- Evidence: the 7-day quality report (4.5% asked back, 1.8% failed), and the Safari case above:
+  a plan-writing AI with the right values in its context reads "xuv700 … comparison with safri"
+  without any new rule.
+- The same pattern already runs in this codebase: AskBI (`analytics/bi/planning.propose`) asks the
+  AI for `AnalyticsSpec` JSON, checks it with `catalog.inspect`, retries once with the error, then
+  compiles. Phase 8 copies the pattern, not the module (AskBI stays untouched), and adds what
+  AskBI lacks: real values in the context, and the no-silent-drop check.
+
+#### What stays exactly as it is (the last 4–5 days of work are reused, not redone)
+- The shared compiler (`compile_builder_query`) and all its shapes; `Catalog` and
+  `catalog.inspect`. **No shared-compiler or spec changes in Phase 8.**
+- Safety: guardrails, region rewrite, fail-closed parsing, EXPLAIN, read-only role, RLS migration.
+- Answers: `narrate_v2` / `narration.py` (numbers from rows, never from the AI), charts,
+  follow-up chips, history, ratings, response snapshots, the Chat Quality report.
+- The value list, `chat_vocabulary.yaml`, `verified_questions.yaml`, the golden set and its runner.
+- The rules pipeline. It stays whole until stage 8D, because it **is** the fallback.
+
+#### What is new (small, in the slot the AI rewrite uses today)
+| # | Piece | What it does |
+|---|---|---|
+| 1 | **Plan format** | `AnalyticsSpec` exactly as v2, the Builder and AskBI use it, inside a small chat wrapper: `kind` (data / clarify / unsupported), `spec`, `assumptions` (shown as "I read this as…"), `clarify` (one question + options), `unmatched` (words the AI could not place). Requested as JSON matching the schema. |
+| 2 | **Context builder** | From the pack via `Catalog.capabilities()`: metrics, dimensions, analyses, periods. From the value list: only candidates for words in the question (exact + closest spellings, e.g. "safri" → Safari, Safari 2.0 Diesel), not all 984 values. Up to 5 verified questions as examples. The previous turn's spec for follow-ups. Data coverage, the latest data date (relative periods anchor to it, as today) and the April–March fiscal rule. Budget about 3k tokens. User text is marked as data, never instructions. |
+| 3 | **Plan checks (code, not AI)** | (a) JSON schema; (b) `catalog.inspect` issues, the same check the Builder and AskBI use; (c) every filter value exists in the value list, spelling snapped to the real value; (d) **no silent drop**: every name-like word the resolver saw must be in the spec or in `unmatched` (`unmatched` → one clarifying question, never ignored); (e) region scope. On failure: one retry with the error text (AskBI pattern), then the fallback below. |
+| 4 | **Spec entry to v2** | `compile_v2` today takes a rules `QuestionPlan` and converts it with `assist_spec`. Add an entry that takes a checked spec directly. Narration, chips and follow-up memory read the rules plan today, so stage 8A starts with a short spike to confirm how much adapter they need. This is the main integration risk, so it is checked first, not discovered late. |
+| 5 | **Cache order** | Check the answer cache before any AI call. Today the AI rewrite runs before the cache check, so cached answers still spent tokens (1,345 in 30 days). |
+
+#### Stages: each has a gate, and each is switched by one setting
+`CHAT_AI_PLAN = off | shadow | rescue | primary`. The default stays `off` until 8A passes.
+
+| Stage | What happens | Users see | Gate to move on |
+|---|---|---|---|
+| **8A. Measure** | Offline replay first: the AI plans the golden set, a new hold-out set, and the last 30 days of real questions. Then `shadow`: the AI plans live questions in the background, the rules still answer, results are compared in the log. | Nothing changes | On executed results: AI plan ≥ rules on golden 60, better on the hold-out set; **0 silent drops**; added p95 ≤ 2.5 s; ≤ 4k tokens per question. Numbers recorded here. |
+| **8B. Rescue** | When the rules would ask back or fail (about 6% today), the AI plan answers instead of the sentence rewrite. | Fewer "did you mean" questions | Asked-back + failed rate falls in the quality report; golden 60/60; a review of 30 rescued answers finds no wrong numbers |
+| **8C. Primary (decision point)** | The AI plans every new data question. Verified questions, cache hits and greetings stay on the 0-token fast lane. | Better reading of free wording | Only if 8A showed the AI plan beats the rules. **If not, 8B is a good final state.** |
+| **8D. Clean-up** | Remove the rules understanding layers (question understanding, rewrites, classifier, interpret step, v1 templates). | Nothing | Only after 2 weeks on 8C with no regression in the nightly golden run and the quality report |
+
+Rough effort: 8A about 3 days including the hold-out set, 8B about 2 days, 8C about 1 day plus the
+2-week watch. Each stage is its own commit.
+
+#### Fallback plan
+- **Per question.** AI timeout, quota exhausted, invalid JSON after one retry, or failed checks →
+  the rules pipeline answers, exactly as today. If the rules cannot answer either → one clarifying
+  question. Never a guess and never a raw error.
+- **AI-written SQL** stays the rare escape lane only (no compiler shape fits), labelled
+  "AI-generated", with the same guardrails. It is not widened in Phase 8.
+- **Whole feature.** Set `CHAT_AI_PLAN=off` and restart: back to today's behaviour, no deploy,
+  no data change. Phase 8 adds no tables, migrations or shared-compiler changes, so nothing has
+  to be rolled back in the database.
+- **Quota.** When the AI quota is exhausted, the chat behaves as `off` automatically, and the
+  quality report shows it.
+- **Code.** Each stage is a separate commit on top of a known-good commit (golden 60/60), so any
+  stage can be reverted alone.
+
+#### Rules for this phase (mistakes not to repeat)
+- No big-bang rewrite. The rules code is deleted only in 8D, after the AI path has proven itself.
+- No new routing layer. The AI plan takes the slot of the AI rewrite (8B) and later of the rules
+  understanding (8C). It replaces, it does not stack.
+- The AI never writes SQL for normal questions and never writes numbers in answers.
+- No question-specific code (no "Safari" rule). Fixes go into the pack, the context or the checks.
+- Not "done" on mocked tests. Every gate is measured live (real AI, real database) and recorded
+  here with numbers.
+- Out of scope: AskBI, Builder, the shared compiler, insurance, RAG.
+
+#### Before 8A starts
+1. Commit the 2026-12-07 fixes. The working value list is required context for the AI.
+2. Write the hold-out set (about 100 questions, from real history, not by the person tuning
+   prompts): misspellings, comparisons, follow-ups, casual wording, questions we cannot answer.
+3. The spike from item 4 above (narration and memory from a spec).
+4. Measure the current model (`gemini-3.5-flash-lite`) for plan accuracy and latency. A stronger
+   model is only considered if it fails the 8A gate.
 
 **Testing budget:** while working, run only the golden groups a change touches
 (`--only <group>`). Run the full set once at the end of each phase. Throwaway probes are for new

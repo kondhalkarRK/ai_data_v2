@@ -145,6 +145,28 @@ def domains_for(industry: Industry, pack: Any | None = None) -> tuple[ValueDomai
     return AUTOMOTIVE_DOMAINS if industry is Industry.AUTOMOTIVE else INSURANCE_DOMAINS
 
 
+def dictionary_sql(domains: tuple[ValueDomain, ...]) -> str:
+    """One UNION ALL query: the most frequent values of each domain."""
+    pieces: list[str] = []
+    for index, domain in enumerate(domains):
+        alias = f"v{index}"
+        pieces.append(
+            "SELECT "
+            f"'{domain.name}' AS domain_name, "
+            f"'{domain.qualified_column}' AS column_name, "
+            f"{alias}.value, {alias}.frequency "
+            "FROM ("
+            f"SELECT {domain.column}::text AS value, COUNT(*)::bigint AS frequency "
+            f"FROM {domain.table} "
+            f"WHERE {domain.column} IS NOT NULL AND {domain.column}::text <> '' "
+            f"GROUP BY {domain.column} "
+            "ORDER BY frequency DESC, value "
+            f"LIMIT {int(domain.max_values)}"
+            f") AS {alias}"
+        )
+    return "\nUNION ALL\n".join(pieces)
+
+
 async def get_value_dictionary(
     connection: AsyncConnection,
     industry: Industry,
@@ -155,23 +177,7 @@ async def get_value_dictionary(
 
     async def load() -> ValueDictionarySnapshot:
         domains = domains_for(industry, pack)
-        pieces: list[str] = []
-        for index, domain in enumerate(domains):
-            pieces.append(
-                "SELECT "
-                f"'{domain.name}' AS domain_name, "
-                f"'{domain.qualified_column}' AS column_name, "
-                "v.value, v.frequency "
-                "FROM ("
-                f"SELECT {domain.column}::text AS value, COUNT(*)::bigint AS frequency "
-                f"FROM {domain.table} "
-                f"WHERE {domain.column} IS NOT NULL AND {domain.column}::text <> '' "
-                f"GROUP BY {domain.column} "
-                "ORDER BY frequency DESC, value "
-                f"LIMIT {int(domain.max_values)}"
-                f") AS v{index}"
-            )
-        result = await connection.execute(text("\nUNION ALL\n".join(pieces)))
+        result = await connection.execute(text(dictionary_sql(domains)))
         aliases_by_value = {
             (domain.qualified_column.casefold(), value.casefold()): aliases
             for domain in domains

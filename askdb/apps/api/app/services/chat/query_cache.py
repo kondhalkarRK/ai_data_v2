@@ -83,4 +83,14 @@ class QueryResultCache:
             return {"entries": len(self._store), "max": self._max}
 
 
-QUERY_CACHE = QueryResultCache()
+def _from_settings() -> QueryResultCache:
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    return QueryResultCache(
+        ttl_seconds=settings.query_cache_ttl_seconds,
+        max_entries=settings.query_cache_max_entries,
+    )
+
+
+QUERY_CACHE = _from_settings()

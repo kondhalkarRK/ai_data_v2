@@ -151,7 +151,10 @@ class Settings(BaseSettings):
     # Entity Catalog refresh in the background at startup (best effort, per industry).
     catalog_refresh_on_startup: bool = True
     llm_fallback_model: str = ""
-    query_cache_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    # Chat answer cache (exact question, per user + region access). Still dropped early when
+    # the data's as-of date changes, on catalog refresh, admin clear or restart.
+    query_cache_ttl_seconds: int = Field(default=86_400, ge=30, le=7 * 86_400)
+    query_cache_max_entries: int = Field(default=1000, ge=50, le=20_000)
 
     # --- chat session memory (analytical context + pending clarification) ---
     chat_analytical_context_max_turns: int = Field(default=8, ge=1, le=50)
