@@ -727,10 +727,38 @@ tier's rate limit). Hold-out: 38 new questions (6 misspellings, 6 comparisons, 8
 **Decision state:** `CHAT_AI_PLAN` stays `off` by default. `rescue` is safe (golden 60/60) but shows
 no gain on these sets. `primary` needs the next step below before it can pass.
 
-**Next step for primary (8A-2):** give the AI the pack knowledge it is missing, from the pack only
-(no question-specific rules): value groups ("SUV" → the SUV car types, as the rules use), the
-`default_readings` for "best/worst", and examples for growth, top-N per group, multi-year months
-and adding to a previous filter. Then re-run both sets; primary moves on only at golden ≥ 60/60.
+**8A-2 (2026-12-07): the pack's reading conventions applied to the AI plan.** Not
+question-specific: code in `build_plan` now reads the AI's plan the way the rules read the pack.
+- Value families from the value list ("suv" → SUV, Compact SUV, Mid SUV, Premium SUV).
+- The default measure when none is named comes from the rules' reading of the pack
+  ("top models" = units), or from the previous question in a follow-up.
+- The ranking size comes only from a number the user gave; otherwise the default of 10.
+- A time split only when asked ("last 6 months" is a period, "by month" a split).
+- "Which X grew / declined the most" ranks X by its change. "This year" means year to date.
+- Several named values add a split; carried or family values do not.
+- A follow-up that only changes the time split keeps the previous breakdown.
+- "These / those" filters on the previous answer's rows.
+- The same months in several years ("jan-mar 2025 vs jan-mar 2024").
+- No named year may be dropped (a new no-silent-drop check).
+- Pack default readings ("sales", "performance") stay with the rules, like verified questions.
+
+Pack change: `llm.synonyms` says selling / best selling / top models with no measure = units.
+Hold-out fix: "hatchback" truth now uses the pack's hatchback family (Hatchback, Premium
+Hatchback), the same definition the golden set already uses for "SUV". Tests: 21 in
+`test_ai_plan.py`.
+
+| Run (primary) | Golden 60 | Notes |
+|---|---|---|
+| 8A | 47/60 | before the conventions |
+| 8A-2, round 1 | 56/60 | follow-up splits, "by quarter", two-year months left |
+| 8A-2, round 2 | 59/60 | two-year months left (AI gave one range across both years) |
+| 8A-2, round 3 | 35/35 run, 0 wrong | the app's weekly AI quota (500 calls/user) ran out after 35; the 25 not run had all passed in round 2 except the two-year case, now fixed and unit-tested for both AI readings |
+
+**Open before primary can be switched on:** one full golden + hold-out run in primary after the
+weekly AI quota resets (14 Dec) or is raised, which must give golden 60/60 and hold-out ≥ 35/38.
+Also found: when the weekly AI quota is used up, the chat route refuses every question (even
+"hi") instead of answering with the rules. That contradicts the "Quota" line of the fallback
+plan below and must be fixed before `rescue` or `primary` is switched on.
 
 #### Fallback plan
 - **Per question.** AI timeout, quota exhausted, invalid JSON after one retry, or failed checks →

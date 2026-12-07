@@ -322,6 +322,32 @@ def test_same_months_in_two_years(catalog: Catalog, snapshot: Any) -> None:
     assert set(plan.period.years) == {2024, 2025}
     assert plan.dimensions == ["year"] and plan.analysis == "breakdown"
 
+    # The AI's other reading (one range across both years) ends the same way.
+    plan = _build(
+        {
+            "metric": "revenue",
+            "dimensions": [],
+            "period": {"type": "range", "start": "2024-01-01", "end": "2025-03-31"},
+        },
+        "revenue jan to mar 2025 vs jan to mar 2024",
+        catalog,
+        snapshot,
+    ).plan
+    assert set(plan.period.years) == {2024, 2025} and plan.dimensions == ["year"]
+
+
+def test_a_named_year_cannot_be_dropped(catalog: Catalog, snapshot: Any) -> None:
+    built = _build(
+        {
+            "metric": "revenue",
+            "period": {"type": "range", "start": "2025-01-01", "end": "2025-12-31"},
+        },
+        "revenue in 2024 and 2025",
+        catalog,
+        snapshot,
+    )
+    assert any("2024" in e for e in built.errors), built.errors
+
 
 def test_unknown_ids_are_errors(catalog: Catalog, snapshot: Any) -> None:
     built = _build(

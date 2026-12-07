@@ -471,14 +471,23 @@ def _period(
     out: AiPeriod, question: str, previous: dict[str, Any] | None, data_as_of: date | None
 ) -> tuple[Period | None, str | None]:
     """The AI's period as a Period, or an error. The deterministic parser wins when it finds one."""
-    named_years = {int(y) for y in _YEAR.findall(question)}
+    named_years = sorted({int(y) for y in _YEAR.findall(question)})
     parsed = parse_period(question, today=data_as_of)
-    # The parser wins, unless the question names more years than its period covers
-    # ("jan to mar 2025 vs jan to mar 2024": the same months in two years).
-    if parsed is not None and not (
-        len(named_years) >= 2 and len(named_years - set(parsed.years)) >= 1 and not parsed.years
-        and out.type == "years"
-    ):
+    if parsed is not None:
+        # "jan to mar 2025 vs jan to mar 2024": the parser reads one year's months; with
+        # several years named it means those months in each year (as the rules read it).
+        if (
+            len(named_years) >= 2
+            and not parsed.years
+            and parsed.start is not None
+            and parsed.end is not None
+            and parsed.start.year == (parsed.end - timedelta(days=1)).year
+        ):
+            first, last = parsed.start, parsed.end - timedelta(days=1)
+            label = f"{first.strftime('%b')}-{last.strftime('%b')} of " + ", ".join(
+                str(y) for y in named_years
+            )
+            return Period(label, parsed.start, parsed.end, years=tuple(named_years)), None
         return parsed, None
     # The rules' relative-year words ("this year" = year to date from the latest data date).
     if _THIS_YEAR.search(question) and not _YEAR.search(question):
@@ -637,6 +646,17 @@ def build_plan(
     period, period_error = _period(out.period, question, previous, data_as_of)
     if period_error:
         errors.append(period_error)
+    elif period is not None:
+        # No silent drop of a named year either.
+        covered: set[int] = set(period.years)
+        if period.start and period.end:
+            covered.update(range(period.start.year, (period.end - timedelta(days=1)).year + 1))
+        missing = [y for y in {int(y) for y in _YEAR.findall(question)} if covered and y not in covered]
+        if missing:
+            errors.append(
+                f"the question names {', '.join(map(str, sorted(missing)))} but the period "
+                "leaves it out; use period.type 'years' for the same months in several years"
+            )
 
     analysis = _ANALYSIS_ALIASES.get(out.analysis, out.analysis)
     if analysis not in _ANALYSES:
@@ -666,6 +686,8 @@ def build_plan(
     for dim in [d for d in dimensions if d in _TIME_DIMS]:
         if not (asked_time or dim in kept_time or (multi_year and dim == "year")):
             dimensions.remove(dim)
+    if multi_year and not any(d in _TIME_DIMS for d in dimensions):
+        dimensions.insert(0, "year")  # several years are compared side by side
     if analysis == "trend" and not asked_time and not kept_time:
         analysis = "basic"
 
