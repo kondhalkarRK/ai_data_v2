@@ -639,7 +639,9 @@ class Catalog:
 
     # -- capabilities --
 
-    def capabilities(self, *, data_as_of: str | None = None) -> AnalyticsCapabilities:
+    def capabilities(
+        self, *, data_as_of: str | None = None, data_from: str | None = None
+    ) -> AnalyticsCapabilities:
         measures = self._pack_measures()
         return AnalyticsCapabilities(
             metrics=[
@@ -679,6 +681,7 @@ class Catalog:
             filter_domains=[FilterDomainCapability(id=d.name, label=d.label) for d in self.domains],
             date_presets=[DatePresetCapability(id=i, label=label) for i, label in DATE_PRESETS],
             data_as_of=data_as_of,
+            data_from=data_from,
         )
 
     # -- inspection --

@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import type { BiPlan, BiReportFilter } from "@nql/shared-types";
+import type { AnalyticsCapabilities, BiPlan, BiReportFilter } from "@nql/shared-types";
 import { Button } from "@/components/ui/button";
 import { apiClient } from "@/lib/api-client";
 import { reportScopeSpec } from "./revenue-lift";
@@ -24,9 +24,28 @@ function monday(value: string) {
   return jan4.toISOString().slice(0, 10);
 }
 
+/** Years that hold data, newest first; the chosen year always stays listed. */
+export function yearOptions(dataFrom?: string | null, dataAsOf?: string | null, selected?: number) {
+  const now = new Date().getFullYear();
+  const last = Number(dataAsOf?.slice(0, 4)) || now;
+  const first = Number(dataFrom?.slice(0, 4)) || last - 9;
+  const years = Array.from({ length: Math.max(1, Math.min(26, last - first + 1)) }, (_, index) => last - index);
+  return selected && !years.includes(selected) ? [...years, selected].sort((a, b) => b - a) : years;
+}
+
 export function ReportFilters({ plan, busy, onApply, hideRegionFilter = false }: { plan: BiPlan; busy: boolean; onApply: (filter: BiReportFilter) => void; hideRegionFilter?: boolean }) {
   const first = reportScopeSpec(plan);
-  const showRegion = !hideRegionFilter && plan.panels.some(panel => panel.title === "Region and model mix");
+  // The server applies the region filter to every panel; offer it whenever the report
+  // breaks anything down by region (or is already filtered), not by a panel's title.
+  const showRegion = !hideRegionFilter && (Boolean(plan.reportFilter?.region) || plan.panels.some(panel => panel.spec.dimensions.includes("region") || panel.spec.filters.some(filter => filter.domain === "region")));
+  const [dataRange, setDataRange] = React.useState<{ dataFrom?: string | null; dataAsOf?: string | null }>({});
+  React.useEffect(() => {
+    const controller = new AbortController();
+    void apiClient.get<AnalyticsCapabilities>("/api/v1/analytics/capabilities", { industry: "automotive", signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setDataRange({ dataFrom: data.dataFrom, dataAsOf: data.dataAsOf }); })
+      .catch(() => undefined); // Without the range the year list falls back to the last ten years.
+    return () => controller.abort();
+  }, []);
   type DraftFilter = Omit<BiReportFilter, "period"> & { period: BiReportFilter["period"] | "current" };
   const initial: DraftFilter = plan.reportFilter ?? { period: "current", year: Number(first?.dateFrom?.slice(0, 4)) || new Date().getFullYear(), month: Number(first?.dateFrom?.slice(5, 7)) || 1, make: first?.filters.find(item => item.domain === "make")?.values[0] ?? null, region: first?.filters.find(item => item.domain === "region")?.values[0] ?? null };
   const [draft, setDraft] = React.useState<DraftFilter>(initial);
@@ -49,8 +68,7 @@ export function ReportFilters({ plan, busy, onApply, hideRegionFilter = false }:
       .catch(() => { if (!controller.signal.aborted) setRegions([]); });
     return () => controller.abort();
   }, [showRegion]);
-  const currentYear = new Date().getFullYear();
-  const years = Array.from({ length: Math.min(26, currentYear - 1999) }, (_, index) => currentYear - index);
+  const years = yearOptions(dataRange.dataFrom, dataRange.dataAsOf, draft.year);
   function submit(event: React.FormEvent) {
     event.preventDefault();
     if (draft.period === "current") return;

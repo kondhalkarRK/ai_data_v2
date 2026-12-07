@@ -118,13 +118,43 @@ async def capabilities_for(
     """Builder options come from the semantic pack; the warehouse only supplies the
     "data through" date, so an unreachable warehouse must not hide the options."""
     catalog = await catalog_for(semantic, industry)
+    first: date | None = None
     as_of: date | None = None
     try:
         async with registry.analytics_connection(industry) as connection:
-            as_of = await _latest_date(connection, *_PRIMARY_FACT[industry])
+            first, as_of = await _date_range(connection, *_PRIMARY_FACT[industry])
     except Exception:
         logger.warning("Analytics warehouse unavailable for capabilities", exc_info=True)
-    return catalog.capabilities(data_as_of=as_of.isoformat() if as_of else None)
+    return _capabilities(catalog, first, as_of)
+
+
+def _capabilities(catalog: Catalog, first: date | None, as_of: date | None) -> AnalyticsCapabilities:
+    return catalog.capabilities(
+        data_as_of=as_of.isoformat() if as_of else None,
+        data_from=first.isoformat() if first else None,
+    )
+
+
+def _as_date(value: object) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    return value if isinstance(value, date) else None
+
+
+async def _date_range(
+    connection: AsyncConnection, table: str, column: str
+) -> tuple[date | None, date | None]:
+    """First and latest loaded dates of the primary fact (the builder's year pickers)."""
+    if not table or not column:
+        return None, None
+    try:
+        row = (
+            await connection.execute(text(f"SELECT MIN({column}), MAX({column}) FROM {table}"))
+        ).one()
+    except Exception:
+        logger.warning("Could not read the date range of %s", table, exc_info=True)
+        return None, None
+    return _as_date(row[0]), _as_date(row[1])
 
 
 async def _latest_date(connection: AsyncConnection, table: str, column: str) -> date | None:
@@ -135,9 +165,7 @@ async def _latest_date(connection: AsyncConnection, table: str, column: str) -> 
     except Exception:
         logger.warning("Could not read the latest date of %s", table, exc_info=True)
         return None
-    if isinstance(value, datetime):
-        return value.date()
-    return value if isinstance(value, date) else None
+    return _as_date(value)
 
 
 class AnalyticsService:
@@ -162,8 +190,8 @@ class AnalyticsService:
 
     async def capabilities(self) -> AnalyticsCapabilities:
         catalog = await catalog_for(self._semantic, self._industry)
-        as_of = await self._data_as_of(*_PRIMARY_FACT[self._industry])
-        return catalog.capabilities(data_as_of=as_of.isoformat() if as_of else None)
+        first, as_of = await _date_range(self._analytics, *_PRIMARY_FACT[self._industry])
+        return _capabilities(catalog, first, as_of)
 
     # -- run --
 

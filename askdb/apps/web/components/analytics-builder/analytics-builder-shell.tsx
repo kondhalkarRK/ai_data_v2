@@ -48,7 +48,7 @@ import * as React from "react";
 import { InsightSummary } from "@/components/chat/insight-summary";
 import { ResultChart, type ChartKind } from "@/components/chat/result-chart";
 import type { InsightDepth, NarrationSections } from "@/components/chat/types";
-import { ModulePageHeader, ModulePanel, ModuleWorkspace } from "@/components/shell/module-chrome";
+import { ModulePanel, ModuleWorkspace } from "@/components/shell/module-chrome";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -111,6 +111,26 @@ const RANK_METHODS: Array<{ id: NonNullable<AnalyticsSpec["rankMethod"]>; label:
   { id: "row_number", label: "Row number", hint: "Unique position for every row (1, 2, 3)" },
 ];
 
+const MAX_METRICS = 3;
+/**
+ * Analyses whose rows are disjoint slices of the same total, so an additive metric
+ * column may be summed into a Total row. Ratios, ranks, running and growth values never are.
+ */
+const TOTAL_ANALYSES = new Set<AnalyticsAnalysisKind>([
+  "basic",
+  "breakdown",
+  "trend",
+  "comparison",
+  "top_n",
+  "bottom_n",
+  "contribution",
+]);
+
+/** Identity of what an analysis computes; the chart type is presentation only. */
+function specKey(spec: AnalyticsSpec): string {
+  return JSON.stringify({ ...spec, viz: undefined });
+}
+
 function startersFor(caps: AnalyticsCapabilities | undefined): Array<{ label: string; spec: AnalyticsSpec }> {
   if (!caps) return [];
   const has = (id: string) => caps.metrics.some((m) => m.id === id && m.supported);
@@ -167,6 +187,10 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
   const [composerTab, setComposerTab] = React.useState<ComposerTab>("metrics");
   const [showFilters, setShowFilters] = React.useState(false);
   const [focusDomain, setFocusDomain] = React.useState<string | null>(null);
+  // The spec that produced the result on screen, so edits after a run are visibly "not run yet".
+  const [resultSpec, setResultSpec] = React.useState<AnalyticsSpec | null>(null);
+  // How the AI read the last "Populate builder" prompt; stays until the next prompt or Clear.
+  const [aiReading, setAiReading] = React.useState<{ prompt: string; explanation: string; spec: AnalyticsSpec } | null>(null);
 
   const run = useAnalyticsRun();
   const assist = useAnalyticsAssist();
@@ -202,6 +226,11 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
     () => Object.fromEntries(datePresets.map((d) => [d.id, d.label])),
     [datePresets],
   );
+  const filterLabels = React.useMemo(
+    () => new Map((caps?.filterDomains ?? []).map((d) => [d.id, d.label])),
+    [caps],
+  );
+  const filterLabel = (domain: string) => filterLabels.get(domain) ?? prettyLabel(domain);
   const analysisCaps = React.useMemo(
     () => new Map((caps?.analyses ?? []).map((a) => [a.id, a])),
     [caps],
@@ -226,6 +255,13 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
   const dateLabel = formatDateRangeLabel(spec, dateLabels);
   const effectiveViz = result?.recommendedViz ?? recommendViz(spec);
   const singleMetric = SINGLE_METRIC_ANALYSES.has(spec.analysis);
+  const stale = Boolean(result && resultSpec && specKey(resultSpec) !== specKey(spec));
+  const aiEdited = Boolean(aiReading && specKey(aiReading.spec) !== specKey(spec));
+  const totalColumns = React.useMemo(() => {
+    if (!TOTAL_ANALYSES.has((resultSpec ?? spec).analysis)) return new Set<string>();
+    const additive = new Set((caps?.metrics ?? []).filter((m) => m.additive).map((m) => m.id));
+    return new Set((resultSpec ?? spec).metrics.filter((id) => additive.has(id)));
+  }, [caps, resultSpec, spec]);
   const ontologyHref = spec.metrics[0]
     ? `/semantic?tab=graph&focus=${encodeURIComponent(spec.metrics[0])}`
     : "/semantic?tab=graph";
@@ -246,9 +282,11 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
       try {
         const payload = await run.mutateAsync(next);
         setResult(payload);
+        setResultSpec(next);
         setPreviewTab(next.viz === "table" || payload.recommendedViz === "table" ? "table" : "chart");
       } catch (err) {
         setResult(null);
+        setResultSpec(null);
         const { suggestions } = issuesFromError(err);
         setErrorSuggestions(suggestions);
         setError(
@@ -294,6 +332,8 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
   function handleResetBuilder() {
     setSpec({ ...EMPTY_SPEC });
     setResult(null);
+    setResultSpec(null);
+    setAiReading(null);
     setError(null);
     setErrorSuggestions([]);
     setComposerTab("metrics");
@@ -309,10 +349,11 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
     if (!aiPrompt.trim()) return;
     setError(null);
     try {
-      const response = await assist.mutateAsync(aiPrompt.trim());
+      const prompt = aiPrompt.trim();
+      const response = await assist.mutateAsync(prompt);
       const next = normalizeSpec({ ...response.spec, viz: "auto" }, EMPTY_SPEC);
       setSpec(next);
-      showFlash(response.explanation.slice(0, 160));
+      setAiReading({ prompt, explanation: response.explanation, spec: next });
       if (next.metrics.length) await executeSpec(next);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not interpret the prompt.");
@@ -320,11 +361,15 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
   }
 
   function toggleMetric(id: string) {
+    if (!spec.metrics.includes(id) && !singleMetric && spec.metrics.length >= MAX_METRICS) {
+      showFlash(`Up to ${MAX_METRICS} metrics per analysis. Remove one to add another.`);
+      return;
+    }
     update((prev) => {
       const exists = prev.metrics.includes(id);
       if (exists) return { ...prev, metrics: prev.metrics.filter((m) => m !== id) };
       if (SINGLE_METRIC_ANALYSES.has(prev.analysis)) return { ...prev, metrics: [id] };
-      return { ...prev, metrics: [...prev.metrics, id].slice(0, 3) };
+      return { ...prev, metrics: [...prev.metrics, id].slice(0, MAX_METRICS) };
     });
   }
 
@@ -427,20 +472,15 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
         </div>
       ) : null}
 
-      <ModulePageHeader
-        eyebrow="Analytics builder"
-        title="Structured analysis workbench"
-        meta={
-          caps?.dataAsOf
-            ? `Compose metrics, dimensions, and filters · Data through ${caps.dataAsOf}`
-            : "Compose metrics, dimensions, filters, and advanced analytics"
-        }
-        actions={
-          <Link href={ontologyHref} className="text-xs font-medium text-primary hover:underline">
-            Inspect in Ontology →
-          </Link>
-        }
-      />
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span>
+          Pick metrics, dimensions and filters, or describe the analysis below
+          {caps?.dataAsOf ? ` · Data through ${caps.dataAsOf}` : ""}
+        </span>
+        <Link href={ontologyHref} className="font-medium text-primary hover:underline">
+          Inspect in Ontology →
+        </Link>
+      </div>
 
       <ModulePanel className="ai-surface mb-1">
         <p className="text-xs text-muted-foreground">
@@ -472,6 +512,43 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
             Populate builder
           </Button>
         </div>
+        {aiReading ? (
+          <div className="mt-3 rounded-xl border border-ai/25 bg-surface/70 px-3 py-2.5 text-xs" aria-live="polite">
+            <div className="flex items-start justify-between gap-3">
+              <p className="font-semibold text-foreground">
+                How I read “{aiReading.prompt}”
+                {aiEdited ? (
+                  <span className="ml-2 font-normal text-muted-foreground">· you have changed the builder since</span>
+                ) : null}
+              </p>
+              <button
+                type="button"
+                className="shrink-0 text-muted-foreground hover:text-foreground"
+                aria-label="Dismiss the AI reading"
+                onClick={() => setAiReading(null)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="mt-1 leading-relaxed text-muted-foreground">{aiReading.explanation}</p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {aiReading.spec.metrics.map((id) => (
+                <SummaryChip key={`m-${id}`} label="Metric" value={metricLabels[id] ?? prettyLabel(id)} />
+              ))}
+              {aiReading.spec.dimensions.map((id) => (
+                <SummaryChip key={`d-${id}`} label="By" value={dimensionLabels[id] ?? prettyLabel(id)} />
+              ))}
+              <SummaryChip
+                label="Analysis"
+                value={analysisCaps.get(aiReading.spec.analysis)?.label ?? prettyLabel(aiReading.spec.analysis)}
+              />
+              <SummaryChip label="Date" value={formatDateRangeLabel(aiReading.spec, dateLabels) || "All dates"} />
+              {aiReading.spec.filters.map((f) => (
+                <SummaryChip key={`f-${f.domain}`} label={filterLabel(f.domain)} value={f.values.join(", ")} />
+              ))}
+            </div>
+          </div>
+        ) : null}
       </ModulePanel>
 
       <div className="relative grid gap-4 lg:grid-cols-[19rem_minmax(0,1fr)]">
@@ -548,6 +625,10 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                 {singleMetric ? (
                   <p className="mb-2 text-[10px] text-muted-foreground">
                     {currentAnalysis?.label ?? "This analysis"} uses one metric; picking another replaces it.
+                  </p>
+                ) : spec.metrics.length >= MAX_METRICS ? (
+                  <p className="mb-2 text-[10px] text-muted-foreground">
+                    {MAX_METRICS} of {MAX_METRICS} metrics chosen. Remove one to add another.
                   </p>
                 ) : null}
                 <SearchableChips
@@ -687,7 +768,7 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                 <SummaryChip label="Date" value={dateLabel || "All dates"} />
                 <SummaryChip
                   label="Filters"
-                  value={spec.filters.map((item) => `${item.domain}: ${item.values.join(", ")}`).join(" · ") || "None"}
+                  value={spec.filters.map((item) => `${filterLabel(item.domain)}: ${item.values.join(", ")}`).join(" · ") || "None"}
                 />
               </div>
             </div>
@@ -737,13 +818,20 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                       showFlash("Duplicated");
                     });
                   }}
+                  canDelete={Boolean(activeAnalysisId)}
+                  deleteName={saveTitle || result?.title || "this analysis"}
                   onDelete={() => {
                     if (!activeAnalysisId) return;
-                    void mutations.remove.mutateAsync(activeAnalysisId).then(() => {
-                      setActiveAnalysisId(null);
-                      setSaveTitle("");
-                      showFlash("Deleted");
-                    });
+                    void mutations.remove
+                      .mutateAsync(activeAnalysisId)
+                      .then(() => {
+                        setActiveAnalysisId(null);
+                        setSaveTitle("");
+                        showFlash("Deleted");
+                      })
+                      .catch((err: unknown) =>
+                        setError(err instanceof ApiError ? err.message : "Could not delete the analysis."),
+                      );
                   }}
                   onExportCsv={() => {
                     if (!result?.rows.length) {
@@ -768,7 +856,7 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                         className="rounded-full bg-info/15 px-2 py-0.5 text-[10px] font-medium"
                         onClick={() => upsertFilter(filt.domain, filt.values.filter((entry) => entry !== value))}
                       >
-                        {filt.domain}: {value} ×
+                        {filterLabel(filt.domain)}: {value} ×
                       </button>
                     )),
                   )}
@@ -793,7 +881,23 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                 </div>
               ) : null}
 
-              <div className="mt-4 min-h-[320px] w-full">
+              {stale && !run.isPending ? (
+                <div
+                  role="status"
+                  className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs"
+                >
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle className="size-3.5 shrink-0 text-warning" />
+                    This result is from your previous selection. Run the analysis to update it.
+                  </span>
+                  <Button type="button" size="sm" className="h-7" disabled={runDisabled} onClick={() => void handleRun()}>
+                    <Play className="size-3" />
+                    Run now
+                  </Button>
+                </div>
+              ) : null}
+
+              <div className={cn("mt-4 min-h-[320px] w-full transition-opacity", stale && "opacity-60")}>
                 {result || run.isPending ? (
                   <div
                     className="mb-3 flex w-full gap-1 overflow-x-auto rounded-xl border border-border/60 bg-muted/25 p-1"
@@ -850,6 +954,7 @@ export function AnalyticsBuilderShell({ pack }: { pack: SemanticPackResponse }) 
                     tab={previewTab}
                     filterLabel={resultFilterDomain}
                     onFilterValue={resultFilterDomain ? (value) => void applyResultFilter(value) : undefined}
+                    totalColumns={totalColumns}
                   />
                 ) : null}
               </div>
@@ -1473,14 +1578,26 @@ export function ResultPreview({
   tab,
   filterLabel,
   onFilterValue,
+  totalColumns,
 }: {
   result: AnalyticsRunResponse;
   viz: AnalyticsVizKind;
   tab: "chart" | "table" | "narration";
   filterLabel: string | null;
   onFilterValue?: (value: string) => void;
+  /** Additive metric columns that may be summed into a Total row. */
+  totalColumns?: Set<string>;
 }) {
   const [insightDepth, setInsightDepth] = React.useState<InsightDepth>("executive");
+  const [sort, setSort] = React.useState<{ column: string; desc: boolean } | null>(null);
+  const sortedRows = React.useMemo(() => sortRows(result.rows, sort), [result.rows, sort]);
+  const totals = React.useMemo(() => {
+    const columns = result.columns.filter((c) => totalColumns?.has(c));
+    if (!columns.length || result.rows.length < 2) return null;
+    return Object.fromEntries(
+      columns.map((c) => [c, result.rows.reduce((sum, row) => sum + (typeof row[c] === "number" ? (row[c] as number) : 0), 0)]),
+    );
+  }, [result.columns, result.rows, totalColumns]);
   const meta = result.meta ?? {};
   const metricFormat = typeof meta.metricFormat === "string" ? meta.metricFormat : undefined;
   const notes = Array.isArray(meta.notes) ? (meta.notes as string[]) : [];
@@ -1559,15 +1676,40 @@ export function ResultPreview({
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-surface-raised">
               <tr>
-                {result.columns.map((column) => (
-                  <th key={column} className="whitespace-nowrap border-b border-border px-3 py-2 font-semibold">
-                    {columnLabel(column)}
-                  </th>
-                ))}
+                {result.columns.map((column) => {
+                  const active = sort?.column === column;
+                  return (
+                    <th
+                      key={column}
+                      aria-sort={active ? (sort.desc ? "descending" : "ascending") : "none"}
+                      className="whitespace-nowrap border-b border-border px-0 py-0 font-semibold"
+                    >
+                      <button
+                        type="button"
+                        className="flex w-full items-center gap-1 px-3 py-2 text-left hover:bg-muted/40"
+                        title={`Sort by ${columnLabel(column)}`}
+                        onClick={() =>
+                          setSort((prev) =>
+                            prev?.column !== column
+                              ? { column, desc: true }
+                              : prev.desc
+                                ? { column, desc: false }
+                                : null,
+                          )
+                        }
+                      >
+                        {columnLabel(column)}
+                        <span aria-hidden="true" className={cn("text-[9px]", active ? "text-foreground" : "text-transparent")}>
+                          {active && !sort.desc ? "▲" : "▼"}
+                        </span>
+                      </button>
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody>
-              {result.rows.map((row, index) => (
+              {sortedRows.map((row, index) => (
                 <tr
                   key={index}
                   className={cn("odd:bg-muted/20", onFilterValue && labelCol && "cursor-pointer hover:bg-info/10")}
@@ -1585,6 +1727,23 @@ export function ResultPreview({
                 </tr>
               ))}
             </tbody>
+            {totals ? (
+              <tfoot className="sticky bottom-0 bg-surface-raised">
+                <tr className="font-semibold">
+                  {result.columns.map((column, index) => (
+                    <td key={column} className="whitespace-nowrap border-t border-border px-3 py-2 tabular-nums">
+                      {column in totals
+                        ? formatCell(totals[column], column, metricFormat)
+                        : index === 0
+                          ? meta.truncated || LIMITED_ANALYSES.has(meta.analysis as AnalyticsAnalysisKind)
+                            ? "Total of shown rows"
+                            : "Total"
+                          : ""}
+                    </td>
+                  ))}
+                </tr>
+              </tfoot>
+            ) : null}
           </table>
           {onFilterValue && filterLabel ? (
             <p className="px-3 py-2 text-[10px] text-muted-foreground">Click a row to focus on that {filterLabel} and re-run.</p>
@@ -1625,6 +1784,27 @@ export function ResultPreview({
       {footer}
     </div>
   );
+}
+
+/** Numbers compare numerically, everything else as text; blanks always sort last. */
+export function sortRows(
+  rows: Array<Record<string, unknown>>,
+  sort: { column: string; desc: boolean } | null,
+): Array<Record<string, unknown>> {
+  if (!sort) return rows;
+  const { column, desc } = sort;
+  return [...rows].sort((a, b) => {
+    const x = a[column];
+    const y = b[column];
+    const blankX = x == null || x === "";
+    const blankY = y == null || y === "";
+    if (blankX || blankY) return blankX === blankY ? 0 : blankX ? 1 : -1;
+    const order =
+      typeof x === "number" && typeof y === "number"
+        ? x - y
+        : String(x).localeCompare(String(y), undefined, { numeric: true });
+    return desc ? -order : order;
+  });
 }
 
 function InsightCard({ narration }: { narration: NarrationSections }) {
@@ -1742,6 +1922,8 @@ function AnalysisActions({
   onSaveTitle,
   onSave,
   onDuplicate,
+  canDelete,
+  deleteName,
   onDelete,
   onExportCsv,
   saving,
@@ -1751,10 +1933,39 @@ function AnalysisActions({
   onSaveTitle: (value: string) => void;
   onSave: () => void;
   onDuplicate: () => void;
+  canDelete: boolean;
+  deleteName: string;
   onDelete: () => void;
   onExportCsv: () => void;
   saving: boolean;
 }) {
+  const [confirming, setConfirming] = React.useState(false);
+  if (confirming && canDelete) {
+    return (
+      <div role="alertdialog" aria-label="Confirm delete" className="flex flex-wrap items-center gap-2 rounded-xl border border-danger/40 bg-danger/10 px-3 py-1.5 text-xs">
+        <span>
+          Delete “{deleteName}”? This can&apos;t be undone.
+        </span>
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          className="h-7 text-danger"
+          autoFocus
+          onClick={() => {
+            setConfirming(false);
+            onDelete();
+          }}
+        >
+          <Trash2 className="size-3.5" />
+          Delete
+        </Button>
+        <Button type="button" size="sm" variant="ghost" className="h-7" onClick={() => setConfirming(false)}>
+          Cancel
+        </Button>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Input
@@ -1771,7 +1982,14 @@ function AnalysisActions({
         <Copy className="size-3.5" />
         Duplicate
       </Button>
-      <Button type="button" size="sm" variant="ghost" onClick={onDelete}>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        disabled={!canDelete}
+        title={canDelete ? undefined : "Only saved analyses can be deleted"}
+        onClick={() => setConfirming(true)}
+      >
         <Trash2 className="size-3.5" />
         Delete
       </Button>

@@ -543,6 +543,8 @@ export interface AnalyticsCapabilities {
   filterDomains: Array<{ id: string; label: string }>;
   datePresets: Array<{ id: string; label: string }>;
   dataAsOf?: string | null;
+  /** First loaded date of the primary fact; with dataAsOf it bounds the year pickers. */
+  dataFrom?: string | null;
 }
 
 export interface AnalyticsAssistResponse {

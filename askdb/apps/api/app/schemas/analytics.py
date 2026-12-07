@@ -263,3 +263,4 @@ class AnalyticsCapabilities(ApiModel):
     filter_domains: list[FilterDomainCapability]
     date_presets: list[DatePresetCapability]
     data_as_of: str | None = None
+    data_from: str | None = None

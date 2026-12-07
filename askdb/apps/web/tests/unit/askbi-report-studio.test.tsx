@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import type { BiPanel, BiPlan, BiReport } from "@nql/shared-types";
 import { apiClient } from "@/lib/api-client";
-import { ReportFilters } from "@/components/analytics-builder/askbi/report-filters";
+import { ReportFilters, yearOptions } from "@/components/analytics-builder/askbi/report-filters";
 import { ReportCanvas } from "@/components/analytics-builder/askbi/report-canvas";
 import { buildOutlookBody, createOutlookDraft, getOutlookToken, prepareOutlookAuth } from "@/components/analytics-builder/askbi/outlook-draft";
 import { panelScope, reportReady } from "@/components/analytics-builder/askbi/use-askbi";
@@ -82,10 +82,25 @@ it("labels an arbitrary AI date range without pretending it is a month", async (
   await waitFor(() => expect(apiClient.get).toHaveBeenCalled());
 });
 
+it("offers the region filter whenever a panel breaks down by region, whatever its title", async () => {
+  vi.spyOn(apiClient, "get").mockResolvedValue({ values: [] } as never);
+  const { unmount } = render(<ReportFilters plan={{ ...plan, panels: [{ ...plan.panels[0]!, title: "Region and model mix" }] }} busy={false} onApply={vi.fn()} />);
+  expect(screen.queryByLabelText("Region")).not.toBeInTheDocument();
+  unmount();
+  render(<ReportFilters plan={{ ...plan, panels: [{ ...plan.panels[0]!, title: "Renamed", spec: { ...spec, dimensions: ["region"] } }] }} busy={false} onApply={vi.fn()} />);
+  expect(screen.getByLabelText("Region")).toBeInTheDocument();
+});
+
+it("lists only years that hold data, keeping the chosen year", () => {
+  expect(yearOptions("2022-04-01", "2025-11-30")).toEqual([2025, 2024, 2023, 2022]);
+  expect(yearOptions("2022-04-01", "2025-11-30", 2019)).toEqual([2025, 2024, 2023, 2022, 2019]);
+  expect(yearOptions(null, "2025-11-30")).toHaveLength(10);
+});
+
 it("offers permitted region refinement on the region and dealer report", async () => {
   vi.spyOn(apiClient, "get").mockImplementation(async path => ({ values: [{ value: path.includes("region-options") ? "Mumbai" : "Tata" }] }) as never);
   const onApply = vi.fn();
-  const regional = { ...plan, panels: [{ ...plan.panels[0]!, title: "Region and model mix" }] };
+  const regional = { ...plan, panels: [{ ...plan.panels[0]!, title: "Region and model mix", spec: { ...spec, dimensions: ["region", "model"] } }] };
   render(<ReportFilters plan={regional} busy={false} onApply={onApply} />);
   await waitFor(() => expect(screen.getByRole("option", { name: "Mumbai" })).toBeInTheDocument());
   await userEvent.selectOptions(screen.getByLabelText("Region"), "Mumbai");

@@ -2,8 +2,10 @@
 
 import * as React from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { MessageSquare, X } from "lucide-react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { ChevronDown, MessageSquare, MoreHorizontal, Save, Share2, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { overlay } from "@/lib/surface";
 import { useRegionAccess } from "@/hooks/use-session";
 import { ConversationPanel } from "./conversation-panel";
 import { ReportCanvas } from "./report-canvas";
@@ -85,7 +87,13 @@ export function AskBI() {
     window.addEventListener("afterprint", () => { root.className = originalTheme; }, { once: true });
     requestAnimationFrame(() => requestAnimationFrame(() => window.print()));
   }
-  const focusPanel = (id: string) => { bi.setSelected(id); setDrawer(false); document.getElementById(`askbi-panel-${id}`)?.scrollIntoView({ block: "nearest" }); };
+  function manualEmail() {
+    if (!plan) return;
+    const subject = encodeURIComponent(`Scio · ${plan.title}`);
+    const body = encodeURIComponent(`Scio report: ${plan.title}\nPeriod: ${scope?.dateFrom} to ${scope?.dateTo}\nMake: ${plan.reportFilter?.make ?? "All makes"}\nRegion filter: ${plan.reportFilter?.region ?? "All permitted regions"}\nRegion access: ${region.label}${plan.panels.some(panel => panel.id === "revenue-lift-baseline") ? `\nRevenue lift target: ${liftPercent}%` : ""}\n\nAttach the PDF exported from AskBI before sending. Recipients must be authorized for the data.`);
+    window.location.href = `mailto:?subject=${subject}&body=${body}`;
+  }
+  const focusPanel =(id: string) => { bi.setSelected(id); setDrawer(false); document.getElementById(`askbi-panel-${id}`)?.scrollIntoView({ block: "nearest" }); };
   const chooseExample = (text: string) => { setQuestion(text); setSidebar(true); if (window.innerWidth < 1024) setDrawer(true); };
   function ask() { if (!question.trim() || busy) return; void bi.command("ask", question.trim()); setQuestion(""); setSidebar(false); setDrawer(false); }
   const chat = <ConversationPanel turns={bi.turns} question={question} setQuestion={setQuestion} selectedTitle={plan?.panels.find(panel => panel.id === bi.selected)?.title}
@@ -94,28 +102,36 @@ export function AskBI() {
   if (bi.capabilityError || (bi.capability && !bi.capability.enabled)) return <section className="rounded-xl border border-border bg-surface-raised p-6" role="alert"><h2 className="font-semibold">AskBI is not available on this API</h2><p className="mt-2 text-sm text-muted-foreground">{bi.capabilityError || "This frontend includes AskBI, but the API feature is disabled for the active industry. Custom Report remains available."}</p><details className="mt-4 text-xs"><summary>Deployment details</summary><p className="mt-2">Frontend: askbi-v2. API requires ASK_ME_ASKBI_ENABLED=true and migration 0014_bi_reports. Restart the API; rebuild the frontend after changing its public flag.</p></details></section>;
   if (!bi.capability) return <p role="status" className="p-6 text-sm text-muted-foreground">Checking reporting capabilities…</p>;
   return <div className="space-y-5">
-    <header className="flex flex-wrap items-center justify-between gap-4">
-      <div className="min-w-0"><p className="text-xs font-medium text-primary">Analytics Builder · Automotive</p><h2 className="mt-1 text-xl font-semibold tracking-tight">Auto Report · AskBI</h2><p className="mt-1 text-xs text-muted-foreground">{bi.report ? `Revision ${bi.report.revision} · ${bi.report.saved ? "Saved report" : "Draft — save to keep in your library"}` : "Ask a question, then explore a governed report"}</p></div>
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <p className="min-w-0 text-xs text-muted-foreground">{bi.report ? `Revision ${bi.report.revision} · ${bi.report.saved ? "Saved report" : "Draft — save to keep in your library"}` : "Ask a question, then explore a governed report"}</p>
       <div className="flex flex-wrap items-center gap-2">
         <label className="sr-only" htmlFor="askbi-saved">Open saved report</label><select id="askbi-saved" className="max-w-56 rounded-lg border border-input bg-background p-2 text-sm" value="" disabled={busy} onChange={event => { const item = bi.saved[Number(event.target.value)]; if (item) void bi.open(item); }}><option value="">Open saved…</option>{bi.saved.map((item, i) => <option key={`${item.source ?? "bi"}:${item.id}`} value={i}>{item.title}{item.source ? ` · ${item.source}` : ""}</option>)}</select>
-        <Button variant="secondary" disabled={!plan || busy} onClick={() => void bi.command("save")}>Save report</Button>
-        <Button variant="ghost" disabled={!plan || busy} onClick={() => void bi.command("refresh")}>Refresh</Button>
-        <Button variant="ghost" disabled={!bi.report?.state.previous || busy} onClick={() => void bi.command("undo")}>Undo</Button>
-        <Button variant="ghost" disabled={!plan || busy} onClick={() => { setTitle(plan?.title ?? ""); setRename(!rename); }}>Rename</Button>
-        <Button variant="ghost" disabled={busy} onClick={() => { bi.reset(); setQuestion(""); setLiftPercent(10); setSidebar(true); }}>New report</Button>
-        {plan && <Button variant="secondary" disabled={!exportReady || busy} onClick={exportPdf} title="Choose Save as PDF in the print dialog">Export PDF</Button>}
-        {plan && <><Button variant="secondary" disabled={!exportReady || busy} onClick={() => void exportImage("copy")} title="Copy a picture, not editable email text">Copy report image</Button><Button variant="ghost" disabled={!exportReady || busy} onClick={() => void exportImage("download")}>Download images</Button></>}
-        {plan && outlookConfigured() && <Button variant="secondary" disabled={!exportReady || busy || !outlookReady} onClick={() => void draftInOutlook()}>{outlookBusy ? "Creating draft…" : outlookReady ? "Create Outlook draft" : "Connecting Outlook…"}</Button>}
-        {plan && <Button variant="ghost" disabled={!exportReady || busy} onClick={() => {
-          const subject = encodeURIComponent(`Scio · ${plan.title}`);
-          const body = encodeURIComponent(`Scio report: ${plan.title}\nPeriod: ${scope?.dateFrom} to ${scope?.dateTo}\nMake: ${plan.reportFilter?.make ?? "All makes"}\nRegion filter: ${plan.reportFilter?.region ?? "All permitted regions"}\nRegion access: ${region.label}${plan.panels.some(panel => panel.id === "revenue-lift-baseline") ? `\nRevenue lift target: ${liftPercent}%` : ""}\n\nAttach the PDF exported from AskBI before sending. Recipients must be authorized for the data.`);
-          window.location.href = `mailto:?subject=${subject}&body=${body}`;
-        }} title="Opens your default mail app; attach the exported PDF before sending">Manual email draft</Button>}
+        <Button variant="secondary" disabled={!plan || busy} onClick={() => void bi.command("save")}><Save className="mr-1.5 size-4" />Save</Button>
+        <Button variant="ghost" disabled={!bi.report?.state.previous || busy} onClick={() => void bi.command("undo")}><Undo2 className="mr-1.5 size-4" />Undo</Button>
+        {plan && <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild><Button variant="secondary" disabled={!exportReady || busy}><Share2 className="mr-1.5 size-4" />Share<ChevronDown className="ml-1 size-3.5" /></Button></DropdownMenu.Trigger>
+          <DropdownMenu.Portal><DropdownMenu.Content align="end" sideOffset={4} className={overlay.dropdown}>
+            <DropdownMenu.Item className={overlay.menuItem} onSelect={exportPdf}>Export PDF <span className="ml-2 text-[11px] text-muted-foreground">Save as PDF in the print dialog</span></DropdownMenu.Item>
+            <DropdownMenu.Item className={overlay.menuItem} onSelect={() => void exportImage("copy")}>Copy report image</DropdownMenu.Item>
+            <DropdownMenu.Item className={overlay.menuItem} onSelect={() => void exportImage("download")}>Download images</DropdownMenu.Item>
+            <DropdownMenu.Separator className="my-1 h-px bg-border" />
+            {outlookConfigured() && <DropdownMenu.Item className={overlay.menuItem} disabled={!outlookReady} onSelect={() => void draftInOutlook()}>{outlookBusy ? "Creating draft…" : outlookReady ? "Create Outlook draft" : "Connecting Outlook…"}</DropdownMenu.Item>}
+            <DropdownMenu.Item className={overlay.menuItem} onSelect={manualEmail}>Manual email draft <span className="ml-2 text-[11px] text-muted-foreground">attach the PDF yourself</span></DropdownMenu.Item>
+          </DropdownMenu.Content></DropdownMenu.Portal>
+        </DropdownMenu.Root>}
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild><Button variant="ghost" aria-label="More report actions" disabled={busy}><MoreHorizontal className="size-4" /></Button></DropdownMenu.Trigger>
+          <DropdownMenu.Portal><DropdownMenu.Content align="end" sideOffset={4} className={overlay.dropdown}>
+            <DropdownMenu.Item className={overlay.menuItem} disabled={!plan} onSelect={() => void bi.command("refresh")}>Refresh data</DropdownMenu.Item>
+            <DropdownMenu.Item className={overlay.menuItem} disabled={!plan} onSelect={() => { setTitle(plan?.title ?? ""); setRename(true); }}>Rename</DropdownMenu.Item>
+            <DropdownMenu.Item className={overlay.menuItem} onSelect={() => { bi.reset(); setQuestion(""); setLiftPercent(10); setSidebar(true); }}>New report</DropdownMenu.Item>
+          </DropdownMenu.Content></DropdownMenu.Portal>
+        </DropdownMenu.Root>
         <Button variant="secondary" className="hidden lg:inline-flex" onClick={() => setSidebar(!sidebar)} aria-pressed={sidebar}><MessageSquare className="mr-2 size-4" />{sidebar ? "Hide chat" : "AskBI"}</Button>
         <Button variant="secondary" className="lg:hidden" onClick={() => setDrawer(true)}><MessageSquare className="mr-2 size-4" />AskBI</Button>
       </div>
     </header>
-    {rename && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); if (busy) return; void bi.command("rename", "", title); setRename(false); }}><label className="sr-only" htmlFor="askbi-title">Report title</label><input id="askbi-title" className="min-w-0 flex-1 rounded-lg border border-input bg-background p-2 text-sm" value={title} onChange={event => setTitle(event.target.value)} maxLength={160} disabled={busy} /><Button disabled={busy || !title.trim()}>Apply title</Button></form>}
+    {rename && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); if (busy) return; void bi.command("rename", "", title); setRename(false); }}><label className="sr-only" htmlFor="askbi-title">Report title</label><input id="askbi-title" className="min-w-0 flex-1 rounded-lg border border-input bg-background p-2 text-sm" value={title} onChange={event => setTitle(event.target.value)} maxLength={160} disabled={busy} /><Button disabled={busy || !title.trim()}>Apply title</Button><Button type="button" variant="ghost" onClick={() => setRename(false)}>Cancel</Button></form>}
     {bi.error && <p role="alert" className="rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{bi.error}</p>}
     {outlookError && <p role="alert" className="rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{outlookError}</p>}
     {imageStatus && <p role="status" className="text-sm text-muted-foreground">{imageStatus}</p>}
