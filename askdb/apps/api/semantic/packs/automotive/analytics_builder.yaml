@@ -1,0 +1,118 @@
+# Analytics Builder content for this domain: starter analyses (Custom Report) and the
+# leadership report templates (Auto Report · AskBI). Everything domain-specific the builder
+# shows lives here, so a new client domain only needs its own copy of this file.
+#
+# starters: a label and a builder spec (metric/dimension ids from semantic_model.yaml).
+#   Starters whose metric isn't supported by the pack are hidden.
+# reports: a report card and its panels.
+#   question  - what the card puts in the AskBI composer; exact matches build the template
+#   period    - last week | last month (the last completed one)
+#   icon      - trend | wallet | map | people | chart | target
+#   panels    - title, metric, and optionally:
+#               breakdown: time | <dimension> | [<dimension>, <dimension>]
+#               viz: kpi | line | area | bar | treemap | heatmap | table (default from shape)
+#               limit: rows to keep (default 1 KPI, 10 one breakdown, 35 time, 100 two)
+#               id: fixed panel id (the revenue lift scenario reads its baseline panels)
+#               prior: true = the same span in the preceding aligned period
+version: "1.0"
+
+starters:
+  - label: Revenue trend, last 12 months
+    spec: {metrics: [revenue], dimensions: [month], analysis: trend, datePreset: last_12_months}
+  - label: Top 10 models
+    spec: {metrics: [revenue], dimensions: [model], analysis: top_n, limit: 10, datePreset: ytd}
+  - label: Market share by brand
+    spec: {metrics: [revenue], dimensions: [make], analysis: contribution, datePreset: ytd}
+  - label: Brands vs last year
+    spec: {metrics: [revenue], dimensions: [make], analysis: basic, datePreset: ytd, compareTo: previous_year}
+  - label: Target achievement by brand
+    spec: {metrics: [revenue], dimensions: [make], analysis: actual_vs_target, datePreset: ytd}
+  - label: Region × vehicle type heatmap
+    spec: {metrics: [units_sold], dimensions: [region, car_type], analysis: basic, limit: 200, datePreset: ytd, viz: heatmap}
+
+reports:
+  - key: ceo
+    label: CEO
+    question: Sales Report for CEO
+    title: Sales Report for CEO
+    description: Sales movement, regions and vehicle mix
+    icon: trend
+    period: last month
+    panels:
+      - {title: Revenue, metric: revenue}
+      - {title: Units sold, metric: units_sold}
+      - {title: Revenue trend, metric: revenue, breakdown: time}
+      - {title: Revenue by region, metric: revenue, breakdown: region}
+      - {title: Units by make, metric: units_sold, breakdown: make, viz: treemap}
+      - {title: Units by model, metric: units_sold, breakdown: model}
+  - key: cfo
+    label: CFO
+    question: Financial Sales Briefing for CFO
+    title: Financial Sales Briefing for CFO
+    description: Revenue, selling price and concentration
+    icon: wallet
+    period: last month
+    panels:
+      - {title: Revenue, metric: revenue}
+      - {title: Average selling price, metric: average_selling_price}
+      - {title: Revenue trend, metric: revenue, breakdown: time}
+      - {title: ASP by make, metric: average_selling_price, breakdown: make}
+      - {title: Revenue by region, metric: revenue, breakdown: region, viz: treemap}
+      - {title: Revenue by dealer, metric: revenue, breakdown: dealer}
+  - key: region
+    label: Region & dealer
+    question: Region & Dealer Performance
+    title: Region & Dealer Performance
+    description: Territories, dealers and model mix
+    icon: map
+    period: last month
+    panels:
+      - {title: Revenue, metric: revenue}
+      - {title: Units sold, metric: units_sold}
+      - {title: Revenue by region, metric: revenue, breakdown: region}
+      - {title: Units by dealer, metric: units_sold, breakdown: dealer}
+      - {title: Revenue trend, metric: revenue, breakdown: time}
+      - {title: Region and model mix, metric: units_sold, breakdown: [region, model], viz: heatmap}
+  - key: team
+    label: Sales team
+    question: Sales Team Performance
+    title: Sales Team Performance
+    description: People, units and leading models
+    icon: people
+    period: last week
+    panels:
+      - {title: Units sold, metric: units_sold}
+      - {title: Active salespeople, metric: active_salespeople}
+      - {title: Units trend, metric: units_sold, breakdown: time}
+      - {title: Units by salesperson, metric: units_sold, breakdown: salesperson}
+      - {title: Orders by dealer, metric: orders, breakdown: dealer}
+      - {title: Units by model, metric: units_sold, breakdown: model, viz: treemap}
+  - key: portfolio
+    label: Vehicle portfolio
+    question: Make & Model Comparison
+    title: Make & Model Comparison
+    description: Volume and selling price by vehicle
+    icon: chart
+    period: last month
+    panels:
+      - {title: Units sold, metric: units_sold}
+      - {title: Average selling price, metric: average_selling_price}
+      - {title: Units by make, metric: units_sold, breakdown: make, viz: treemap}
+      - {title: Models by units, metric: units_sold, breakdown: model}
+      - {title: ASP by model, metric: average_selling_price, breakdown: model}
+      - {title: Revenue trend, metric: revenue, breakdown: time}
+  - key: lift
+    label: Revenue lift
+    question: Show revenue lift against a 10% target
+    title: Revenue Lift
+    description: Actual growth against a chosen lift target
+    icon: target
+    period: last month
+    assumption: Lift targets are scenarios based on the preceding aligned period, not forecasts.
+    panels:
+      - {title: Current revenue, metric: revenue}
+      - {title: Prior-period revenue, metric: revenue, id: revenue-lift-baseline, prior: true}
+      - {title: Revenue trend, metric: revenue, breakdown: time, viz: area}
+      - {title: Revenue by region, metric: revenue, breakdown: region, limit: 100}
+      - {title: Prior revenue by region, metric: revenue, breakdown: region, limit: 100, id: revenue-lift-region-baseline, prior: true}
+      - {title: Revenue by make, metric: revenue, breakdown: make, viz: treemap}

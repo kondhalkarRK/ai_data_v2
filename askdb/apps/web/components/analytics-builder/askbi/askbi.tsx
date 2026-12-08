@@ -15,7 +15,10 @@ import { createOutlookDraft, getOutlookToken, outlookConfigured, prepareOutlookA
 import { createReportSnapshot, copyReportImage, downloadReportImages } from "./report-export";
 import { reportReady, useAskBI } from "./use-askbi";
 
-export function AskBI({ incoming = null }: { incoming?: { analysisId: string; nonce: number } | null } = {}) {
+/** Something to open in Auto Report: a saved report, an older board or workspace, or a Custom analysis to add. */
+export type AskBIIncoming = { kind: "analysis" | "report" | "board" | "workspace"; id: string; title?: string; nonce: number };
+
+export function AskBI({ incoming = null }: { incoming?: AskBIIncoming | null } = {}) {
   const bi = useAskBI();
   const region = useRegionAccess();
   const [question, setQuestion] = React.useState("");
@@ -56,13 +59,14 @@ export function AskBI({ incoming = null }: { incoming?: { analysisId: string; no
     const item = bi.saved.find(candidate => !candidate.source && candidate.id === id);
     if (item) { openedLink.current = true; void bi.open(item); }
   }, [bi]);
-  // "Add to report" from Custom Report: append to the open report, or start one from it.
+  // From the Library or "Add to report": a Custom analysis is appended to the open report
+  // (or starts one); saved reports and older boards/workspaces open as they are.
   const handledIncoming = React.useRef<number | null>(null);
   React.useEffect(() => {
     if (!incoming || handledIncoming.current === incoming.nonce || !bi.capability?.enabled || bi.status) return;
     handledIncoming.current = incoming.nonce;
-    if (bi.report?.state.plan) void bi.command("add_analysis", "", incoming.analysisId, null);
-    else void bi.open({ id: incoming.analysisId, title: "", source: "analysis" });
+    if (incoming.kind === "analysis" && bi.report?.state.plan) void bi.command("add_analysis", "", incoming.id, null);
+    else void bi.open({ id: incoming.id, title: incoming.title ?? "", source: incoming.kind === "report" ? undefined : incoming.kind });
   }, [incoming, bi]);
   async function draftInOutlook() {
     if (!bi.report || !plan || !reportRoot.current || !exportReady || exportLock.current || !outlookReady) return;
@@ -110,10 +114,14 @@ export function AskBI({ incoming = null }: { incoming?: { analysisId: string; no
   if (bi.capabilityError || (bi.capability && !bi.capability.enabled)) return <section className="rounded-xl border border-border bg-surface-raised p-6" role="alert"><h2 className="font-semibold">AskBI is not available on this API</h2><p className="mt-2 text-sm text-muted-foreground">{bi.capabilityError || "This frontend includes AskBI, but the API feature is disabled for the active industry. Custom Report remains available."}</p><details className="mt-4 text-xs"><summary>Deployment details</summary><p className="mt-2">Frontend: askbi-v2. API requires ASK_ME_ASKBI_ENABLED=true and migration 0014_bi_reports. Restart the API; rebuild the frontend after changing its public flag.</p></details></section>;
   if (!bi.capability) return <p role="status" className="p-6 text-sm text-muted-foreground">Checking reporting capabilities…</p>;
   return <div className="space-y-5">
-    <header className="flex flex-wrap items-center justify-between gap-3">
-      <p className="min-w-0 text-xs text-muted-foreground">{bi.report ? `Revision ${bi.report.revision} · ${bi.report.saved ? "Saved report" : "Draft — save to keep in your library"}` : "Ask a question, then explore a governed report"}</p>
+    <header className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-card)] border border-border/70 bg-surface-raised px-3 py-2 shadow-[var(--shadow-card)]">
+      <p className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+        {bi.report ? <>
+          <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold ${bi.report.saved ? "bg-success/15 text-success" : "bg-warning/15 text-warning"}`}><span className="size-1.5 rounded-full bg-current" />{bi.report.saved ? "Saved" : "Draft"}</span>
+          <span>Revision {bi.report.revision}{bi.report.saved ? "" : " · save to keep it in your Library"}</span>
+        </> : <span>Ask a question, then explore a governed report</span>}
+      </p>
       <div className="flex flex-wrap items-center gap-2">
-        <label className="sr-only" htmlFor="askbi-saved">Open saved report</label><select id="askbi-saved" className="max-w-56 rounded-lg border border-input bg-background p-2 text-sm" value="" disabled={busy} onChange={event => { const item = bi.saved[Number(event.target.value)]; if (item) void bi.open(item); }}><option value="">Open saved…</option>{bi.saved.map((item, i) => <option key={`${item.source ?? "bi"}:${item.id}`} value={i}>{item.title}{item.source ? ` · ${item.source}` : ""}</option>)}</select>
         <Button variant="secondary" disabled={!plan || busy} onClick={() => void bi.command("save")}><Save className="mr-1.5 size-4" />Save</Button>
         <Button variant="ghost" disabled={!bi.report?.state.previous || busy} onClick={() => void bi.command("undo")}><Undo2 className="mr-1.5 size-4" />Undo</Button>
         {plan && <DropdownMenu.Root>
@@ -125,6 +133,7 @@ export function AskBI({ incoming = null }: { incoming?: { analysisId: string; no
             <DropdownMenu.Separator className="my-1 h-px bg-border" />
             {outlookConfigured() && <DropdownMenu.Item className={overlay.menuItem} disabled={!outlookReady} onSelect={() => void draftInOutlook()}>{outlookBusy ? "Creating draft…" : outlookReady ? "Create Outlook draft" : "Connecting Outlook…"}</DropdownMenu.Item>}
             <DropdownMenu.Item className={overlay.menuItem} onSelect={manualEmail}>Manual email draft <span className="ml-2 text-[11px] text-muted-foreground">attach the PDF yourself</span></DropdownMenu.Item>
+            {!outlookConfigured() && <p className="max-w-64 px-2 pb-1 pt-1.5 text-[10px] leading-snug text-muted-foreground">Outlook drafts with charts need a Microsoft Entra connection.</p>}
           </DropdownMenu.Content></DropdownMenu.Portal>
         </DropdownMenu.Root>}
         <DropdownMenu.Root>
@@ -144,11 +153,10 @@ export function AskBI({ incoming = null }: { incoming?: { analysisId: string; no
     {outlookError && <p role="alert" className="rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{outlookError}</p>}
     {imageStatus && <p role="status" className="text-sm text-muted-foreground">{imageStatus}</p>}
     {draftLink && <p role="status" className="text-sm">Outlook draft created for your review. <a className="text-primary underline" href={draftLink} target="_blank" rel="noopener noreferrer">Open draft</a>. Review recipients before sending.</p>}
-    {plan && !outlookConfigured() && <p className="text-xs text-muted-foreground">Outlook drafts with charts and PDF need a Microsoft Entra connection. Use Manual email draft and attach the exported PDF until it is configured.</p>}
     {bi.report?.warning && <p className="text-sm text-muted-foreground">{bi.report.warning}</p>}
     {plan && <ReportFilters key={JSON.stringify(plan.reportFilter ?? scope?.dateFrom)} plan={plan} busy={Boolean(bi.status) || outlookBusy || imageBusy} hideRegionFilter={region.hideRegionFilter} onApply={selection => void bi.command("filter", "", undefined, undefined, false, selection)} />}
     <div className={`grid items-start gap-5 ${sidebar ? "lg:grid-cols-[minmax(0,1fr)_340px] xl:grid-cols-[minmax(0,1fr)_360px]" : ""}`}>
-      <div className="min-w-0"><div ref={reportRoot} className="askbi-printable"><ReportCanvas plan={plan} results={bi.results} selected={bi.selected} onSelect={id => { bi.setSelected(id); setSidebar(true); }} onCommand={(...args) => void bi.command(...args)} onRetry={id => { const panel = plan?.panels.find(p => p.id === id); if (panel) void bi.retryPanel(panel); }} onExample={chooseExample} busy={Boolean(bi.status) || outlookBusy || imageBusy} briefing={bi.briefing} scopeLabel={region.label} question={bi.turns.find(turn => turn.question)?.question} liftPercent={liftPercent} onLiftPercent={value => { if (!busy) setLiftPercent(value); }} /></div></div>
+      <div className="min-w-0"><div ref={reportRoot} className="askbi-printable"><ReportCanvas plan={plan} results={bi.results} selected={bi.selected} onSelect={id => { bi.setSelected(id); setSidebar(true); }} onCommand={(...args) => void bi.command(...args)} onRetry={id => { const panel = plan?.panels.find(p => p.id === id); if (panel) void bi.retryPanel(panel); }} onExample={chooseExample} busy={Boolean(bi.status) || outlookBusy || imageBusy} briefing={bi.briefing} scopeLabel={region.label} question={bi.turns.find(turn => turn.question)?.question} liftPercent={liftPercent} onLiftPercent={value => { if (!busy) setLiftPercent(value); }} cards={bi.capability?.reports ?? []} onCrossFilter={(panelId, _domain, value) => { if (!busy) void bi.command("cross_filter", "", value ?? "", panelId); }} /></div></div>
       {sidebar && <aside className="sticky top-4 hidden h-[calc(100dvh-23rem)] min-h-[26rem] max-h-[48rem] overflow-hidden rounded-2xl border border-border bg-surface-raised lg:block" aria-label="Report assistant">{chat}</aside>}
     </div>
     <Dialog.Root open={drawer} onOpenChange={setDrawer}><Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-black/40" /><Dialog.Content className="fixed inset-y-0 right-0 z-50 w-full max-w-md border-l border-border bg-background shadow-lg"><Dialog.Title className="sr-only">AskBI report assistant</Dialog.Title><Dialog.Description className="sr-only">Ask a question about this report or refine a selected chart.</Dialog.Description><Dialog.Close className="absolute right-3 top-3 z-10 rounded p-1 focus-visible:outline-ring" aria-label="Close conversation"><X className="size-4" /></Dialog.Close>{chat}</Dialog.Content></Dialog.Portal></Dialog.Root>

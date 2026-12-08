@@ -578,6 +578,18 @@ export interface AnalyticsCapabilities {
   dataAsOf?: string | null;
   /** First loaded date of the primary fact; with dataAsOf it bounds the year pickers. */
   dataFrom?: string | null;
+  /** Starter analyses from the pack (analytics_builder.yaml). */
+  starters?: Array<{ label: string; description?: string; spec: AnalyticsSpec }>;
+}
+
+/** An AskBI report card from the pack; its question builds the report template. */
+export interface BiReportCard {
+  key: string;
+  label: string;
+  question: string;
+  title: string;
+  description: string;
+  icon: "trend" | "wallet" | "map" | "people" | "chart" | "target";
 }
 
 export interface AnalyticsAssistResponse {
@@ -738,6 +750,14 @@ export interface BiPlan {
   panels: BiPanel[];
   assumptions: string[];
   reportFilter?: BiReportFilter | null;
+  crossFilter?: BiCrossFilter | null;
+}
+/** A value clicked in one panel that filters the other panels. */
+export interface BiCrossFilter {
+  panelId: string;
+  domain: string;
+  value: string;
+  label: string;
 }
 export interface BiReportFilter {
   period: "year" | "month" | "week";

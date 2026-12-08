@@ -105,7 +105,7 @@ def test_undated_fast_path_does_not_discard_qualifiers():
     assert planning.fast_plan("total sales by region for Tata", NOW, None) is None
 
 
-@pytest.mark.parametrize("question", list(planning.LEADERSHIP_PROMPTS))
+@pytest.mark.parametrize("question", planning.leadership_questions())
 def test_leadership_report_presets_are_governed_and_bounded(catalog, question):
     proposal = planning.fast_plan(question, NOW, None)
     assert proposal is not None and proposal.plan is not None

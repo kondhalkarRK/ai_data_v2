@@ -1,49 +1,115 @@
 "use client";
 
 import type { SemanticPackResponse } from "@nql/shared-types";
+import { Sparkles, SlidersHorizontal } from "lucide-react";
 import * as React from "react";
 
-import { AnalyticsBuilderShell } from "@/components/analytics-builder/analytics-builder-shell";
-import { AskWiz } from "@/components/analytics-builder/askwiz";
-import { AnalyticsWorkspace } from "@/components/analytics-builder/analytics-workspace";
-import { AskBI } from "@/components/analytics-builder/askbi/askbi";
+import { AnalyticsBuilderShell, type BuilderController } from "@/components/analytics-builder/analytics-builder-shell";
+import { AskBI, type AskBIIncoming } from "@/components/analytics-builder/askbi/askbi";
+import { SavedLibrary, type LibraryItem } from "@/components/analytics-builder/saved-library";
 import { useActiveIndustry, useSession } from "@/hooks/use-session";
+import { cn } from "@/lib/utils";
 
+/**
+ * Analytics Builder: Custom Report (governed point-and-click) and, for automotive with
+ * AskBI enabled, Auto Report. One Library holds everything saved in either mode.
+ */
 export function BuilderModes({ pack }: { pack: SemanticPackResponse }) {
   const industry = useActiveIndustry();
   const { data: user } = useSession();
   const askbi = (process.env.NEXT_PUBLIC_ASK_ME_ASKBI_ENABLED ?? "false").toLowerCase() === "true";
-  if (industry === "automotive" && askbi) return <AutomotiveModes key={JSON.stringify([user?.id, user?.role, user?.regionAccess, "askbi"])} pack={pack} askbi />;
-  const unified = (process.env.NEXT_PUBLIC_ASK_ME_ANALYTICS_WORKSPACE_ENABLED ?? "false").toLowerCase() === "true";
-  if (industry === "automotive" && unified) return <AnalyticsWorkspace key={JSON.stringify([user?.id, user?.role, user?.regionAccess])} pack={pack} />;
-  const enabled = (process.env.NEXT_PUBLIC_ASK_ME_ASKWIZ_ENABLED ?? "true").toLowerCase() === "true";
-  if (industry !== "automotive" || !enabled) return <AnalyticsBuilderShell key={industry} pack={pack} />;
-  // Remount both workspaces when identity/access changes, never retain another scope's results.
-  const scope = JSON.stringify([user?.id, user?.role, user?.regionAccess]);
-  return <AutomotiveModes key={scope} pack={pack} />;
+  // Remount when identity or access changes so no result from another scope stays on screen.
+  const scope = JSON.stringify([user?.id, user?.role, user?.regionAccess, industry]);
+  if (industry === "automotive" && askbi) return <AutomotiveModes key={scope} pack={pack} />;
+  return <CustomOnly key={scope} pack={pack} />;
 }
 
-function AutomotiveModes({ pack, askbi = false }: { pack: SemanticPackResponse; askbi?: boolean }) {
+function CustomOnly({ pack }: { pack: SemanticPackResponse }) {
+  const builder = React.useRef<BuilderController | null>(null);
+  return (
+    <div className="space-y-4">
+      <div className="flex justify-end">
+        <SavedLibrary reports={false} onOpen={(item) => { if (item.kind === "analysis") builder.current?.open(item.analysis); }} />
+      </div>
+      <AnalyticsBuilderShell pack={pack} controllerRef={builder} />
+    </div>
+  );
+}
+
+const MODES = [
+  { id: "custom" as const, label: "Custom Report", hint: "Pick governed metrics and fields", icon: SlidersHorizontal },
+  { id: "auto" as const, label: "Auto Report · AskBI", hint: "Ask for a report in plain language", icon: Sparkles },
+];
+
+function AutomotiveModes({ pack }: { pack: SemanticPackResponse }) {
   const [mode, setMode] = React.useState<"custom" | "auto">("custom");
   const [visited, setVisited] = React.useState(false);
-  // A Custom analysis on its way into the Auto Report; the nonce lets the same one be sent twice.
-  const [incoming, setIncoming] = React.useState<{ analysisId: string; nonce: number } | null>(null);
-  const sendToReport = React.useCallback((analysisId: string) => {
-    setIncoming({ analysisId, nonce: Date.now() });
-    setMode("auto");
-    setVisited(true);
-  }, []);
+  // Something on its way into Auto Report; the nonce lets the same item be sent twice.
+  const [incoming, setIncoming] = React.useState<AskBIIncoming | null>(null);
+  const builder = React.useRef<BuilderController | null>(null);
   const requestedAuto = React.useSyncExternalStore(
     () => () => {},
-    () => askbi && (new URLSearchParams(window.location.search).has("askbiReport") || new URLSearchParams(window.location.search).get("mode") === "auto"),
+    () => {
+      const params = new URLSearchParams(window.location.search);
+      return params.has("askbiReport") || params.get("mode") === "auto";
+    },
     () => false,
   );
   const activeMode = requestedAuto && !visited ? "auto" : mode;
-  return <div className="space-y-5">
-    <div role="group" aria-label="Analytics Builder mode" className="inline-flex rounded-xl border border-border bg-surface-raised p-1">
-      {(["custom", "auto"] as const).map((value) => <button key={value} type="button" aria-pressed={activeMode === value} onClick={() => { setMode(value); setVisited(true); }} className={`rounded-lg px-5 py-2 text-sm font-medium focus-visible:outline-ring ${activeMode === value ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}>{value === "auto" ? askbi ? "Auto Report · AskBI" : "Auto · AskWiz" : askbi ? "Custom Report" : "Custom"}</button>)}
+  const goAuto = React.useCallback((next: AskBIIncoming) => {
+    setIncoming(next);
+    setMode("auto");
+    setVisited(true);
+  }, []);
+  const sendToReport = React.useCallback((analysisId: string) => goAuto({ kind: "analysis", id: analysisId, nonce: Date.now() }), [goAuto]);
+
+  function openFromLibrary(item: LibraryItem) {
+    if (item.kind === "analysis") {
+      setMode("custom");
+      setVisited(true);
+      builder.current?.open(item.analysis);
+      return;
+    }
+    goAuto({ kind: item.kind, id: item.id, title: item.title, nonce: Date.now() });
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div role="group" aria-label="Analytics Builder mode" className="inline-flex rounded-[calc(var(--radius-card)+2px)] border border-border/70 bg-surface-raised p-1 shadow-[var(--shadow-card)]">
+          {MODES.map(({ id, label, hint, icon: Icon }) => {
+            const active = activeMode === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={active}
+                title={hint}
+                onClick={() => {
+                  setMode(id);
+                  setVisited(true);
+                }}
+                className={cn(
+                  "flex items-center gap-2 rounded-[var(--radius-card)] px-4 py-2 text-sm font-medium transition-all duration-200 focus-visible:outline-ring",
+                  active ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                <Icon aria-hidden="true" className="size-4" />
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <SavedLibrary reports onOpen={openFromLibrary} />
+      </div>
+      <div hidden={activeMode !== "custom"}>
+        <AnalyticsBuilderShell pack={pack} onSendToReport={sendToReport} controllerRef={builder} />
+      </div>
+      {visited || requestedAuto ? (
+        <div hidden={activeMode !== "auto"}>
+          <AskBI incoming={incoming} />
+        </div>
+      ) : null}
     </div>
-    <div hidden={activeMode !== "custom"}><AnalyticsBuilderShell pack={pack} onSendToReport={askbi ? sendToReport : undefined} /></div>
-    {visited || requestedAuto ? <div hidden={activeMode !== "auto"}>{askbi ? <AskBI incoming={incoming} /> : <AskWiz />}</div> : null}
-  </div>;
+  );
 }

@@ -1,16 +1,16 @@
 "use client";
 
 import * as React from "react";
-import type { AnalyticsRunResponse, AnalyticsSpec, BiPanel, BiPlan, BiReport, BiReportFilter, BiTurn, BiUsage } from "@nql/shared-types";
+import type { AnalyticsRunResponse, AnalyticsSpec, BiPanel, BiPlan, BiReport, BiReportCard, BiReportFilter, BiTurn, BiUsage } from "@nql/shared-types";
 import { apiClient, ApiError } from "@/lib/api-client";
 
 export const BI_ROOT = "/api/v1/analytics/bi";
 const options = { industry: "automotive" as const };
 type RunResult = { result: AnalyticsRunResponse; evidence: string; queryCount: number; elapsedMs: number };
 export type PanelResult = Partial<RunResult> & { scope?: string; resultSpec?: AnalyticsSpec; error?: string; loading?: boolean; revision?: number; loadedAt?: string };
-export type ReportAction = "ask" | "save" | "undo" | "refresh" | "remove" | "move_up" | "move_down" | "visualize" | "rename" | "filter" | "add_analysis";
+export type ReportAction = "ask" | "save" | "undo" | "refresh" | "remove" | "move_up" | "move_down" | "visualize" | "rename" | "filter" | "add_analysis" | "cross_filter";
 export type SavedOption = { id: string; title: string; source?: "analysis" | "board" | "workspace" };
-export type Capability = { enabled: boolean; engine: string; schemaVersion: number; advancedEnabled: boolean; migration: string };
+export type Capability = { enabled: boolean; engine: string; schemaVersion: number; advancedEnabled: boolean; migration: string; reports?: BiReportCard[] };
 const failure = (error: unknown) => error instanceof ApiError ? `${error.message}${error.requestId && error.requestId !== "-" ? ` (reference ${error.requestId})` : ""}` : error instanceof Error ? error.message : "The request failed. Please retry.";
 export const panelScope = (panel: BiPanel) => JSON.stringify({ ...panel.spec, viz: undefined, grain: panel.grain ?? null, daily: panel.daily ?? false, calculation: panel.calculation ?? null });
 // The reused renderer expects the original workspace scope encoding.

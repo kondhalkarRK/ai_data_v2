@@ -22,8 +22,11 @@ import {
   BarChart3,
   Boxes,
   Calendar,
+  CheckCircle2,
   ChevronDown,
+  Code2,
   Copy,
+  ShieldCheck,
   Download,
   Filter,
   Gauge,
@@ -53,10 +56,11 @@ import {
 import Link from "next/link";
 import * as React from "react";
 
+import { MatrixHeatmap, PivotTable, Treemap, categoryColumns } from "@/components/analytics-builder/viz";
 import { InsightSummary } from "@/components/chat/insight-summary";
 import { ResultChart, type ChartKind } from "@/components/chat/result-chart";
 import type { InsightDepth, NarrationSections } from "@/components/chat/types";
-import { ModulePanel, ModuleWorkspace } from "@/components/shell/module-chrome";
+import { ModulePanel } from "@/components/shell/module-chrome";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -66,7 +70,6 @@ import {
   useAnalyticsInspect,
   useAnalyticsRun,
   useFilterValues,
-  useSavedAnalyses,
   useSavedAnalysisMutations,
 } from "@/hooks/use-analytics";
 import {
@@ -110,7 +113,6 @@ const COMPOSER_TABS = [
 
 type ComposerTab = (typeof COMPOSER_TABS)[number]["id"];
 
-const DIM_GROUP_ORDER = ["Time", "Geography", "Vehicle", "Product", "Policy", "Sales Organization", "Distribution", "Claims"];
 const ANALYSIS_GROUP_ORDER = ["Basics", "Ranking", "Distribution", "Running", "Moving", "Growth", "Variance"];
 const WINDOW_OPTIONS = [3, 6, 12];
 const RANK_METHODS: Array<{ id: NonNullable<AnalyticsSpec["rankMethod"]>; label: string; hint: string }> = [
@@ -232,25 +234,9 @@ function writeSpecToUrl(spec: AnalyticsSpec | null) {
   if (url.href !== window.location.href) window.history.replaceState(null, "", url);
 }
 
-function startersFor(caps: AnalyticsCapabilities | undefined): Array<{ label: string; spec: AnalyticsSpec }> {
-  if (!caps) return [];
-  const has = (id: string) => caps.metrics.some((m) => m.id === id && m.supported);
-  const items: Array<{ label: string; spec: AnalyticsSpec }> = [];
-  const add = (label: string, spec: Partial<AnalyticsSpec>) =>
-    items.push({ label, spec: { ...EMPTY_SPEC, ...spec } });
-  if (has("revenue")) {
-    add("Revenue trend, last 12 months", { metrics: ["revenue"], dimensions: ["month"], analysis: "trend", datePreset: "last_12_months" });
-    add("Top 10 models", { metrics: ["revenue"], dimensions: ["model"], analysis: "top_n", limit: 10 });
-    add("Market share by brand", { metrics: ["revenue"], dimensions: ["make"], analysis: "contribution" });
-    add("Target achievement by brand", { metrics: ["revenue"], dimensions: ["make"], analysis: "actual_vs_target", datePreset: "ytd" });
-  }
-  if (has("gross_written_premium")) {
-    add("Premium trend, last 12 months", { metrics: ["gross_written_premium"], dimensions: ["month"], analysis: "trend", datePreset: "last_12_months" });
-    add("Premium share by line", { metrics: ["gross_written_premium"], dimensions: ["line_of_business"], analysis: "contribution" });
-    add("Top 10 agents by premium", { metrics: ["gross_written_premium"], dimensions: ["agent"], analysis: "top_n", limit: 10 });
-    add("Claims paid YoY", { metrics: ["claims_paid"], dimensions: ["month"], analysis: "yoy_growth", datePreset: "last_12_months" });
-  }
-  return items.slice(0, 4);
+/** Starter analyses come from the pack (analytics_builder.yaml), already validated by the API. */
+function startersFor(caps: AnalyticsCapabilities | undefined): Array<{ label: string; description?: string; spec: AnalyticsSpec }> {
+  return (caps?.starters ?? []).slice(0, 6).map((item) => ({ ...item, spec: normalizeSpec(item.spec, EMPTY_SPEC) }));
 }
 
 function capabilitiesErrorText(err: unknown): string {
@@ -273,13 +259,20 @@ function issuesFromError(err: unknown): { issues: AnalyticsIssue[]; suggestions:
   };
 }
 
+/** What the page around the builder can ask it to do (the Library opens analyses here). */
+export interface BuilderController {
+  open: (item: SavedAnalysis) => void;
+}
+
 export function AnalyticsBuilderShell({
   pack,
   onSendToReport,
+  controllerRef,
 }: {
   pack: SemanticPackResponse;
   /** Auto Report is available: add the saved analysis (by id) to the open report. */
   onSendToReport?: (analysisId: string) => void;
+  controllerRef?: React.RefObject<BuilderController | null>;
 }) {
   const regionAccess = useRegionAccess();
   // A shared link (?analysis=…) opens with its selection. The builder mounts in the browser
@@ -313,7 +306,6 @@ export function AnalyticsBuilderShell({
 
   const run = useAnalyticsRun();
   const assist = useAnalyticsAssist();
-  const saved = useSavedAnalyses();
   const mutations = useSavedAnalysisMutations();
   const capsQuery = useAnalyticsCapabilities();
   const caps = capsQuery.data;
@@ -637,6 +629,12 @@ export function AnalyticsBuilderShell({
     if (next.metrics.length) await executeSpec(next);
   }
 
+  // Kept current every render so the Library always calls the latest loadSaved.
+  React.useEffect(() => {
+    if (!controllerRef) return;
+    controllerRef.current = { open: (item) => void loadSaved(item) };
+  });
+
   const groupedDimensions = React.useMemo(() => {
     const groups = new Map<string, Array<{ id: string; label: string }>>();
     for (const dim of caps?.dimensions ?? []) {
@@ -644,7 +642,8 @@ export function AnalyticsBuilderShell({
       list.push({ id: dim.id, label: dim.label });
       groups.set(dim.group, list);
     }
-    const order = [...DIM_GROUP_ORDER, ...[...groups.keys()].filter((g) => !DIM_GROUP_ORDER.includes(g))];
+    // Time first, then the groups in the order the pack's catalog lists them.
+    const order = ["Time", ...[...groups.keys()].filter((g) => g !== "Time")];
     return order.filter((g) => groups.has(g)).map((g) => ({ group: g, items: groups.get(g) ?? [] }));
   }, [caps]);
 
@@ -662,31 +661,58 @@ export function AnalyticsBuilderShell({
   const runDisabled = run.isPending || spec.metrics.length === 0 || (settled && blocked);
 
   return (
-    <ModuleWorkspace className="analytics-builder relative min-h-[70vh]">
+    // Ctrl/⌘ + Enter runs from anywhere in the builder.
+    <div
+      className="analytics-builder relative min-h-[70vh] space-y-6"
+      onKeyDown={(event: React.KeyboardEvent) => {
+        if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !runDisabled) {
+          event.preventDefault();
+          void handleRun();
+        }
+      }}
+    >
       {flash ? (
-        <div className="fixed bottom-6 right-6 z-50 max-w-sm rounded-xl border border-border bg-surface-raised px-4 py-2 text-sm shadow-overlay">
+        <div
+          role="status"
+          className="fixed bottom-6 right-6 z-50 flex max-w-sm items-start gap-2 rounded-xl border border-border bg-surface-raised px-4 py-2.5 text-sm shadow-[var(--shadow-overlay)] animate-[fade-in_180ms_ease-out]"
+        >
+          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-primary" />
           {flash}
         </div>
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>
-          Pick metrics, dimensions and filters, or describe the analysis below
-          {caps?.dataAsOf ? ` · Data through ${caps.dataAsOf}` : ""}
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-surface-raised px-2.5 py-1 font-medium">
+            <ShieldCheck className="size-3.5 text-success" />
+            Governed metrics · read-only · your data access
+          </span>
+          {caps?.dataAsOf ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-surface-raised px-2.5 py-1 font-medium">
+              <span className="size-1.5 rounded-full bg-success" />
+              Data through {caps.dataAsOf}
+            </span>
+          ) : null}
         </span>
         <Link href={ontologyHref} className="font-medium text-primary hover:underline">
           Inspect in Ontology →
         </Link>
       </div>
 
-      <ModulePanel className="ai-surface mb-1">
-        <p className="text-xs text-muted-foreground">
-          Describe an analysis in plain language to populate the builder, or configure metrics and
-          dimensions manually.
-        </p>
-        <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+      <section className="relative overflow-hidden rounded-[var(--radius-card)] border border-ai/25 bg-surface-raised p-4 shadow-[var(--shadow-card)] sm:p-5">
+        <div aria-hidden="true" className="pointer-events-none absolute -right-20 -top-24 size-64 rounded-full bg-ai/10 blur-3xl" />
+        <div className="relative flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+            <span className="flex size-6 items-center justify-center rounded-lg bg-ai/15 text-ai">
+              <Sparkles className="size-3.5" />
+            </span>
+            Describe the analysis
+          </h2>
+          <p className="text-[11px] text-muted-foreground">The AI fills in the builder; you review before running.</p>
+        </div>
+        <div className="relative mt-3 flex flex-col gap-2 sm:flex-row">
           <div className="relative flex-1">
-            <Sparkles className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-ai" />
+            <Wand2 className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ai" />
             <Input
               value={aiPrompt}
               onChange={(event) => setAiPrompt(event.target.value)}
@@ -694,14 +720,17 @@ export function AnalyticsBuilderShell({
                 if (event.key === "Enter") void handleAssist();
               }}
               placeholder="Try “Top 3 models within each brand” or “Revenue trend last 12 months”"
-              className="h-10 border-border/80 bg-surface pl-10"
+              className="h-11 border-border/80 bg-background pl-10 pr-14 text-sm shadow-inner"
               aria-label="AI assisted builder prompt"
             />
+            <kbd className="pointer-events-none absolute right-3 top-1/2 hidden -translate-y-1/2 rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:block">
+              Enter
+            </kbd>
           </div>
           <Button
             type="button"
             variant="ai"
-            className="h-10"
+            className="h-11 px-5"
             disabled={assist.isPending || !aiPrompt.trim()}
             onClick={() => void handleAssist()}
           >
@@ -710,7 +739,7 @@ export function AnalyticsBuilderShell({
           </Button>
         </div>
         {aiReading ? (
-          <div className="mt-3 rounded-xl border border-ai/25 bg-surface/70 px-3 py-2.5 text-xs" aria-live="polite">
+          <div className="relative mt-3 rounded-xl border border-ai/25 bg-ai/5 px-3 py-2.5 text-xs" aria-live="polite">
             <div className="flex items-start justify-between gap-3">
               <p className="font-semibold text-foreground">
                 How I read “{aiReading.prompt}”
@@ -746,15 +775,17 @@ export function AnalyticsBuilderShell({
             </div>
           </div>
         ) : null}
-      </ModulePanel>
+      </section>
 
       <div className="relative grid gap-4 lg:grid-cols-[19rem_minmax(0,1fr)]">
         <aside className="space-y-2 lg:sticky lg:top-3 lg:self-start">
-          <p className="px-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Configure</p>
+          <p className="px-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Build your analysis</p>
           <div className="flex flex-col gap-1.5" role="tablist" aria-label="Builder sections">
-            {COMPOSER_TABS.map((tab) => {
+            {COMPOSER_TABS.map((tab, index) => {
               const Icon = tab.icon;
               const active = composerTab === tab.id;
+              const count = tab.id === "metrics" ? spec.metrics.length : tab.id === "dimensions" ? spec.dimensions.length : 0;
+              const done = tab.id === "advanced" ? spec.analysis !== "basic" : count > 0;
               const summary =
                 tab.id === "metrics"
                   ? spec.metrics.map((id) => metricLabels[id] ?? prettyLabel(id)).join(", ")
@@ -768,23 +799,32 @@ export function AnalyticsBuilderShell({
                   role="tab"
                   aria-selected={active}
                   className={cn(
-                    "flex items-center gap-3 rounded-2xl border px-3 py-2.5 text-left shadow-sm transition-colors",
+                    "group relative flex items-center gap-3 overflow-hidden rounded-[var(--radius-card)] border px-3 py-2.5 text-left transition-all duration-200",
                     active
-                      ? "border-primary/50 bg-primary/10 text-foreground"
-                      : "border-border/60 bg-surface-raised/85 text-muted-foreground hover:bg-muted/40",
+                      ? "border-primary/45 bg-surface-raised text-foreground shadow-[var(--shadow-raised)]"
+                      : "border-border/60 bg-surface-raised/70 text-muted-foreground shadow-[var(--shadow-card)] hover:border-border hover:bg-surface-raised",
                   )}
                   onClick={() => setComposerTab(tab.id)}
                 >
+                  {active ? <span aria-hidden="true" className="absolute inset-y-2 left-0 w-1 rounded-r-full bg-primary" /> : null}
                   <span
                     className={cn(
-                      "flex size-8 items-center justify-center rounded-xl border",
-                      active ? "border-primary/30 bg-background" : "border-border/50 bg-muted/30",
+                      "relative flex size-9 shrink-0 items-center justify-center rounded-xl",
+                      active ? "bg-primary text-primary-foreground" : done ? "bg-primary/10 text-primary" : "bg-muted/60",
                     )}
                   >
                     <Icon className="size-4" />
+                    <span className="absolute -right-1 -top-1 flex size-4 items-center justify-center rounded-full border border-surface-raised bg-foreground text-[9px] font-bold text-background">
+                      {index + 1}
+                    </span>
                   </span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-semibold text-foreground">{tab.label}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-foreground">{tab.label}</span>
+                      {count ? (
+                        <span className="rounded-full bg-primary/10 px-1.5 text-[10px] font-semibold tabular-nums text-primary">{count}</span>
+                      ) : null}
+                    </span>
                     <span className="block truncate text-[11px]">{summary || tab.hint}</span>
                   </span>
                 </button>
@@ -998,10 +1038,14 @@ export function AnalyticsBuilderShell({
             <IssuesPanel errors={errors} warnings={warnings} onFix={handleFix} />
           ) : null}
 
-          <ModulePanel className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-            <div className="min-w-0 flex-1">
-              <p className="text-[11px] font-semibold uppercase tracking-wide text-info">Query summary</p>
-              <p className="mt-1 text-sm font-medium leading-snug">{sentence}</p>
+          <section
+            aria-label="Query summary"
+            className="relative flex flex-col gap-3 overflow-hidden rounded-[var(--radius-card)] border border-border/70 bg-surface-raised p-4 shadow-[var(--shadow-card)] md:flex-row md:items-center md:justify-between"
+          >
+            <div aria-hidden="true" className="absolute inset-y-0 left-0 w-1 bg-gradient-to-b from-primary to-info" />
+            <div className="min-w-0 flex-1 pl-1">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">You&apos;re asking for</p>
+              <p className="mt-1 text-[15px] font-semibold leading-snug tracking-tight">{sentence}</p>
               <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
                 <SummaryChip label="Analysis" value={currentAnalysis?.label ?? prettyLabel(spec.analysis)} />
                 <SummaryChip label="Date" value={dateLabel || "All dates"} />
@@ -1023,32 +1067,35 @@ export function AnalyticsBuilderShell({
             <div className="flex shrink-0 flex-col items-stretch gap-1">
               <Button
                 type="button"
-                className="h-12 px-6 text-sm"
+                className="h-12 px-6 text-sm shadow-[var(--shadow-raised)]"
                 disabled={runDisabled}
-                title={blocked ? errors[0]?.message : undefined}
+                title={blocked ? errors[0]?.message : "Run (Ctrl/⌘ + Enter)"}
                 onClick={() => void handleRun()}
               >
                 {run.isPending ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-                Run analysis
+                {stale ? "Run again" : "Run analysis"}
               </Button>
-              {settled && blocked ? (
-                <span className="text-center text-[10px] text-muted-foreground">Fix the highlighted issue to run</span>
-              ) : null}
+              <span className="text-center text-[10px] text-muted-foreground">
+                {settled && blocked ? "Fix the highlighted issue to run" : "Ctrl/⌘ + Enter"}
+              </span>
             </div>
-          </ModulePanel>
+          </section>
 
           {report?.suggestions.length && spec.metrics.length ? (
             <SuggestionStrip suggestions={report.suggestions} onPick={(s) => void applySuggestion(s)} />
           ) : null}
 
           <main className="space-y-3">
-            <div className="rounded-[var(--radius-card)] border border-border/60 bg-surface-raised p-4 shadow-[var(--shadow-card)]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="rounded-[var(--radius-card)] border border-border/70 bg-surface-raised p-4 shadow-[var(--shadow-card)] sm:p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h3 className="text-base font-semibold tracking-tight">{result?.title ?? "Chart / table preview"}</h3>
-                  <p className="text-xs text-muted-foreground">
-                    {result ? <ResultMetaLine result={result} /> : "Configure the analysis and run it, or pick a starter."}
-                  </p>
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-primary">{result ? "Result" : "Preview"}</p>
+                  <h3 className="mt-0.5 text-lg font-semibold tracking-tight">{result?.title ?? "Your analysis appears here"}</h3>
+                  {result ? (
+                    <ResultMetaLine result={result} />
+                  ) : (
+                    <p className="mt-1 text-xs text-muted-foreground">Configure the analysis and run it, or pick a starter.</p>
+                  )}
                 </div>
                 <AnalysisActions
                   result={result}
@@ -1098,13 +1145,14 @@ export function AnalyticsBuilderShell({
 
               {spec.filters.length ? (
                 <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-muted-foreground">Focus:</span>
+                  <span className="text-[11px] text-muted-foreground">Filtered to</span>
                   {spec.filters.flatMap((filt) =>
                     filt.values.map((value) => (
                       <button
                         key={`${filt.domain}-${value}`}
                         type="button"
-                        className="rounded-full bg-info/15 px-2 py-0.5 text-[10px] font-medium"
+                        title="Remove this filter"
+                        className="rounded-full border border-primary/25 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-primary/15"
                         onClick={() => upsertFilter(filt.domain, filt.values.filter((entry) => entry !== value))}
                       >
                         {filterLabel(filt.domain)}
@@ -1166,9 +1214,10 @@ export function AnalyticsBuilderShell({
                         <button
                           key={item.id}
                           type="button"
+                          aria-pressed={active}
                           className={cn(
-                            "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium",
-                            active ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:bg-background/60",
+                            "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors",
+                            active ? "bg-background text-foreground shadow-sm ring-1 ring-border/60" : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
                           )}
                           onClick={() => {
                             setSpec((prev) => ({ ...prev, viz: item.id }));
@@ -1196,10 +1245,7 @@ export function AnalyticsBuilderShell({
                 {!result && !run.isPending ? (
                   <EmptyPreview starters={starters} onPick={(item) => void applySuggestion({ ...item, description: "" })} />
                 ) : run.isPending ? (
-                  <div className="flex h-[320px] items-center justify-center gap-2 text-sm text-muted-foreground">
-                    <Loader2 className="size-4 animate-spin" />
-                    Compiling governed SQL and running…
-                  </div>
+                  <ResultSkeleton />
                 ) : result ? (
                   <ResultPreview
                     result={result}
@@ -1220,38 +1266,87 @@ export function AnalyticsBuilderShell({
               </div>
             </div>
 
-            <div className="rounded-[var(--radius-card)] border border-border/60 bg-surface-raised">
+            <div className="overflow-hidden rounded-[var(--radius-card)] border border-border/70 bg-surface-raised shadow-[var(--shadow-card)]">
               <button
                 type="button"
-                className="flex w-full items-center justify-between px-4 py-3 text-left text-sm font-medium"
+                aria-expanded={sqlOpen}
+                className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left text-sm font-medium hover:bg-muted/30"
                 onClick={() => setSqlOpen((value) => !value)}
               >
-                <span>View SQL</span>
+                <span className="flex items-center gap-2">
+                  <Code2 className="size-4 text-muted-foreground" />
+                  Governed SQL
+                  <span className="text-[11px] font-normal text-muted-foreground">read-only, generated from the semantic layer</span>
+                </span>
                 <ChevronDown className={cn("size-4 text-muted-foreground transition-transform", sqlOpen && "rotate-180")} />
               </button>
               {sqlOpen ? (
-                <pre className="overflow-x-auto border-t border-border/50 bg-surface-sunken/40 px-4 py-3 font-mono text-[11px] leading-relaxed text-muted-foreground">
-                  {result?.sql ?? "Run an analysis to inspect the generated SQL."}
-                </pre>
+                <div className="relative border-t border-border/50 bg-surface-sunken/50">
+                  {result?.sql ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="absolute right-2 top-2 h-7 text-[11px]"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(result.sql).then(
+                          () => showFlash("SQL copied"),
+                          () => showFlash("Copy failed"),
+                        );
+                      }}
+                    >
+                      <Copy className="size-3.5" />
+                      Copy
+                    </Button>
+                  ) : null}
+                  <pre className="max-h-80 overflow-auto px-4 py-3 pr-20 font-mono text-[11px] leading-relaxed text-muted-foreground">
+                    {result?.sql ?? "Run an analysis to inspect the generated SQL."}
+                  </pre>
+                </div>
               ) : null}
             </div>
 
-            <SavedList items={saved.data ?? []} activeId={activeAnalysisId} onLoad={(item) => void loadSaved(item)} loading={saved.isPending} />
           </main>
         </div>
       </div>
-    </ModuleWorkspace>
+    </div>
   );
 }
 
 function ResultMetaLine({ result }: { result: AnalyticsRunResponse }) {
   const meta = result.meta ?? {};
+  const comparison = meta.comparison as AnalyticsComparison | null | undefined;
   const parts = [
-    `${result.rows.length}${meta.truncated ? "+" : ""} rows`,
+    `${result.rows.length.toLocaleString("en-IN")}${meta.truncated ? "+" : ""} rows`,
     meta.dateLabel ? String(meta.dateLabel) : null,
-    meta.dataAsOf ? `data through ${String(meta.dataAsOf)}` : null,
-  ].filter(Boolean);
-  return <>{parts.join(" · ")}</>;
+    comparison ? `vs ${comparison.label}` : null,
+    meta.dataAsOf ? `Data through ${String(meta.dataAsOf)}` : null,
+  ].filter((part): part is string => Boolean(part));
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-1.5">
+      {parts.map((part) => (
+        <span key={part} className="inline-flex items-center rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+          {part}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function ResultSkeleton() {
+  return (
+    <div role="status" aria-label="Running the analysis" className="flex h-[320px] flex-col justify-end gap-3 rounded-xl border border-border/50 p-5">
+      <div className="flex flex-1 items-end gap-3">
+        {[62, 88, 45, 72, 54, 95, 38, 66].map((height, index) => (
+          <div key={index} className="flex-1 animate-pulse rounded-t-md bg-muted" style={{ height: `${height}%`, animationDelay: `${index * 80}ms` }} />
+        ))}
+      </div>
+      <p className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" />
+        Compiling governed SQL and running…
+      </p>
+    </div>
+  );
 }
 
 function IssuesPanel({
@@ -1945,6 +2040,7 @@ export function ResultPreview({
 }) {
   const [insightDepth, setInsightDepth] = React.useState<InsightDepth>("executive");
   const [sort, setSort] = React.useState<{ column: string; desc: boolean } | null>(null);
+  const [pivoted, setPivoted] = React.useState(false);
   const sortedRows = React.useMemo(() => sortRows(result.rows, sort), [result.rows, sort]);
   const comparison = (result.meta?.comparison ?? null) as AnalyticsComparison | null;
   const totals = React.useMemo(
@@ -2036,8 +2132,46 @@ export function ResultPreview({
       );
     }
     const labelCol = filterLabel ? result.columns[0] : null;
+    const valueKey = String(meta.valueColumn ?? "");
+    const categories = categoryColumns(result.columns, result.rows, [valueKey]);
+    const canPivot = categories.length >= 2 && result.columns.includes(valueKey);
+    const pivotToggle = canPivot ? (
+      <div className="mb-2 inline-flex rounded-lg border border-border/60 bg-muted/30 p-0.5 text-[11px]" role="group" aria-label="Table layout">
+        {[
+          { id: false, label: "Rows" },
+          { id: true, label: `Pivot by ${columnLabel(categories[1]!)}` },
+        ].map((option) => (
+          <button
+            key={String(option.id)}
+            type="button"
+            aria-pressed={pivoted === option.id}
+            className={cn("rounded-md px-2.5 py-1 font-medium", pivoted === option.id ? "bg-background shadow-sm" : "text-muted-foreground hover:text-foreground")}
+            onClick={() => setPivoted(option.id)}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+    ) : null;
+    if (canPivot && pivoted) {
+      return (
+        <div>
+          {pivotToggle}
+          <PivotTable
+            rows={result.rows}
+            rowKey={categories[0]!}
+            columnKey={categories[1]!}
+            valueKey={valueKey}
+            format={(value) => formatCell(value, valueKey, metricFormat)}
+            showTotals={Boolean(totalColumns?.has(valueKey))}
+          />
+          {footer}
+        </div>
+      );
+    }
     return (
       <div>
+        {pivotToggle}
         <div className="max-h-[420px] overflow-auto rounded-xl border border-border/50">
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-surface-raised">
@@ -2128,10 +2262,24 @@ export function ResultPreview({
   const points = chart.points.length ? chart.points : result.rows;
   const pointKeys = Object.keys(points[0] ?? {});
   if (viz === "heatmap" || viz === "treemap") {
-    const Preview = viz === "heatmap" ? HeatmapPreview : TreemapPreview;
+    const format = (value: number) => formatCell(value, chart.y, metricFormat);
+    const pick = onFilterValue ? (label: string) => onFilterValue(label) : undefined;
+    const categories = categoryColumns(result.columns, result.rows, [chart.y]);
     return (
       <div>
-        <Preview points={points} labelCol={chart.x} valueCol={chart.y} metricFormat={metricFormat} />
+        {viz === "heatmap" && categories.length >= 2 ? (
+          <MatrixHeatmap rows={result.rows} rowKey={categories[0]!} columnKey={categories[1]!} valueKey={chart.y} format={format} onPick={pick} />
+        ) : viz === "heatmap" ? (
+          <HeatmapPreview points={points} labelCol={chart.x} valueCol={chart.y} metricFormat={metricFormat} />
+        ) : (
+          <Treemap
+            title={result.title}
+            items={points.map((row) => ({ label: formatCell(row[chart.x], chart.x), value: Number(row[chart.y]) || 0 }))}
+            format={format}
+            onPick={pick}
+          />
+        )}
+        {pick && pickHint ? <p className="mt-1 text-[10px] text-muted-foreground">{pickHint}</p> : null}
         {footer}
       </div>
     );
@@ -2279,63 +2427,59 @@ function HeatmapPreview({
   );
 }
 
-function TreemapPreview({
-  points,
-  labelCol,
-  valueCol,
-  metricFormat,
-}: {
-  points: Array<Record<string, unknown>>;
-  labelCol: string;
-  valueCol: string;
-  metricFormat?: string;
-}) {
-  const items = points.slice(0, 12).map((row) => ({
-    label: formatCell(row[labelCol], labelCol),
-    value: Math.abs(Number(row[valueCol]) || 0),
-  }));
-  const total = items.reduce((sum, item) => sum + item.value, 0) || 1;
-  return (
-    <div className="flex min-h-[280px] flex-wrap overflow-hidden rounded-xl border border-border/50">
-      {items.map((item, index) => (
-        <div
-          key={`${item.label}-${index}`}
-          className="flex min-w-[20%] flex-col justify-end border border-background/40 bg-info/20 p-2 text-xs"
-          style={{ flexGrow: Math.max(item.value / total, 0.08), minHeight: 88 }}
-        >
-          <p className="truncate font-medium">{item.label}</p>
-          <p className="tabular-nums text-muted-foreground">{formatCell(item.value, valueCol, metricFormat)}</p>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function EmptyPreview({
   starters,
   onPick,
 }: {
-  starters: Array<{ label: string; spec: AnalyticsSpec }>;
+  starters: Array<{ label: string; description?: string; spec: AnalyticsSpec }>;
   onPick: (item: { label: string; spec: AnalyticsSpec }) => void;
 }) {
   return (
-    <div className="flex min-h-[280px] flex-col items-center justify-center rounded-xl border border-dashed border-border/70 bg-muted/20 px-4 py-8 text-center">
-      <BarChart3 className="mb-2 size-8 text-muted-foreground/70" />
-      <p className="text-sm font-medium">Your insight appears here</p>
-      <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-        Start with a guided analysis, or compose a metric, dimensions and an analysis on the left.
-      </p>
+    <div className="flex min-h-[300px] flex-col justify-center rounded-xl border border-dashed border-border/70 bg-gradient-to-b from-muted/30 to-transparent px-4 py-8">
+      <div className="text-center">
+        <span className="mx-auto flex size-11 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+          <BarChart3 className="size-5" />
+        </span>
+        <p className="mt-3 text-sm font-semibold">Start with a proven analysis</p>
+        <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
+          Pick a starter to see it run, or build your own with metrics, breakdowns and an analysis on the left.
+        </p>
+      </div>
       {starters.length ? (
-        <div className="mt-4 flex flex-wrap justify-center gap-2">
-          {starters.map((item) => (
-            <Button key={item.label} type="button" size="sm" variant="secondary" onClick={() => onPick(item)}>
-              {item.label}
-            </Button>
-          ))}
+        <div className="mx-auto mt-5 grid w-full max-w-3xl gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {starters.map((item) => {
+            const Icon = starterIcon(item.spec);
+            return (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => onPick(item)}
+                className="group flex items-center gap-3 rounded-xl border border-border/70 bg-surface-raised px-3 py-2.5 text-left shadow-[var(--shadow-card)] transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-[var(--shadow-raised)] focus-visible:outline-ring"
+              >
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                  <Icon className="size-4" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-semibold">{item.label}</span>
+                  {item.description ? <span className="block truncate text-[11px] text-muted-foreground">{item.description}</span> : null}
+                </span>
+                <Play className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>
   );
+}
+
+function starterIcon(spec: AnalyticsSpec): React.ComponentType<{ className?: string }> {
+  if (spec.viz === "heatmap") return Grid3x3;
+  if (spec.compareTo) return GitCompareArrows;
+  if (spec.analysis === "contribution") return PieChart;
+  if (spec.analysis === "trend" || spec.dimensions.some((d) => TIME_DIMENSIONS.has(d))) return LineChart;
+  if (spec.analysis === "actual_vs_target") return Gauge;
+  return BarChart3;
 }
 
 function AnalysisActions({
@@ -2448,44 +2592,3 @@ function AnalysisActions({
   );
 }
 
-function SavedList({
-  items,
-  activeId,
-  onLoad,
-  loading,
-}: {
-  items: SavedAnalysis[];
-  activeId: string | null;
-  onLoad: (item: SavedAnalysis) => void;
-  loading: boolean;
-}) {
-  return (
-    <section className="rounded-[var(--radius-card)] border border-border/60 bg-surface-raised p-4">
-      <h3 className="text-sm font-semibold">Saved analyses</h3>
-      <p className="mb-3 text-[11px] text-muted-foreground">Definitions only; reopening re-runs against the latest data.</p>
-      {loading ? (
-        <p className="text-xs text-muted-foreground">Loading…</p>
-      ) : !items.length ? (
-        <p className="text-xs text-muted-foreground">No saved analyses yet.</p>
-      ) : (
-        <ul className="divide-y divide-border/50">
-          {items.map((item) => (
-            <li key={item.id}>
-              <button
-                type="button"
-                className={cn(
-                  "flex w-full items-center justify-between gap-3 py-2.5 text-left text-sm hover:bg-muted/30",
-                  activeId === item.id && "text-primary",
-                )}
-                onClick={() => onLoad(item)}
-              >
-                <span className="truncate font-medium">{item.title}</span>
-                <span className="shrink-0 text-[10px] text-muted-foreground">{new Date(item.updatedAt).toLocaleDateString()}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}

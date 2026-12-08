@@ -16,6 +16,7 @@ from app.services.analytics.bi.advanced import prepare
 from app.services.analytics.bi.execution import validate_values
 from app.services.analytics.bi.llm import BiCompletion, BiProviderError
 from app.services.analytics.bi.planning import (
+    apply_cross_filter,
     apply_report_filter,
     propose,
     refresh_dates,
@@ -183,6 +184,12 @@ async def turn(base: AnalyticsService, report_id: uuid.UUID, body: BiTurnRequest
                 state.plan = BiPlan(title=title, panels=added[:6])
             state.pending = None
             answer = f"Added “{title}” from Custom Report with its exact dates."
+        elif body.action == "cross_filter":
+            if not state.plan:
+                raise ValidationError("Create a report first.")
+            state.plan, answer = apply_cross_filter(state.plan, selected, body.value, catalog)
+            await validate_values(base, state.plan.panels)
+            state.pending = None
         elif body.action == "filter":
             if not state.plan or not body.report_filter:
                 raise ValidationError("Choose a valid report period before applying filters.")

@@ -7,8 +7,6 @@ import { useAskBI } from "@/components/analytics-builder/askbi/use-askbi";
 import { BuilderModes } from "@/components/analytics-builder/builder-modes";
 
 vi.mock("@/components/analytics-builder/analytics-builder-shell", () => ({ AnalyticsBuilderShell: () => <div>Custom builder content</div> }));
-vi.mock("@/components/analytics-builder/analytics-workspace", () => ({ AnalyticsWorkspace: () => <div>Legacy unified content</div> }));
-vi.mock("@/components/analytics-builder/askwiz", () => ({ AskWiz: () => <div>Old AskWiz content</div> }));
 vi.mock("@/components/analytics-builder/askbi/askbi", () => ({ AskBI: () => <div>AskBI report content</div> }));
 const session = vi.hoisted(() => ({ industry: "automotive" }));
 vi.mock("@/hooks/use-session", () => ({ useActiveIndustry: () => session.industry, useSession: () => ({ data: { id: "user", role: "admin", regionAccess: {} } }) }));

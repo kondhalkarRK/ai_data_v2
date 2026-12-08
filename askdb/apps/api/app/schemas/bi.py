@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import Field, model_validator
 
-from app.schemas.analytics_workspace import WorkspacePanel
+from app.schemas.analytics_workspace import WorkspaceFilter, WorkspacePanel
 from app.schemas.askwiz import StrictModel
 
 
@@ -26,6 +26,17 @@ class BiPanel(WorkspacePanel):
         return self
 
 
+class BiCrossFilter(StrictModel):
+    """A value clicked in one panel that filters every other panel it applies to."""
+
+    panel_id: str = Field(min_length=1, max_length=80)
+    domain: str = Field(min_length=1, max_length=80)
+    value: str = Field(min_length=1, max_length=160)
+    label: str = Field(default="", max_length=80)
+    # Panels' own filters on this domain before the click, restored when it's cleared.
+    saved: dict[str, list[WorkspaceFilter]] = Field(default_factory=dict)
+
+
 class BiPlan(StrictModel):
     version: Literal[2] = 2
     title: str = Field(min_length=1, max_length=160)
@@ -33,6 +44,7 @@ class BiPlan(StrictModel):
     panels: list[BiPanel] = Field(min_length=1, max_length=6)
     assumptions: list[str] = Field(default_factory=list, max_length=6)
     report_filter: "BiReportFilter | None" = None
+    cross_filter: BiCrossFilter | None = None
 
     @model_validator(mode="after")
     def shape(self) -> "BiPlan":
@@ -128,6 +140,8 @@ class BiTurnRequest(StrictModel):
         "filter",
         # value = id of a saved Custom Report analysis to append as panel(s).
         "add_analysis",
+        # selectedPanelId = the clicked panel, value = the clicked category (empty clears).
+        "cross_filter",
     ] = "ask"
     value: str | None = Field(default=None, max_length=160)
     report_filter: "BiReportFilter | None" = None

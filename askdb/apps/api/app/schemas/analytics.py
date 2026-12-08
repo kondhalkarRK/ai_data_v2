@@ -273,6 +273,12 @@ class DatePresetCapability(ApiModel):
     label: str
 
 
+class BuilderStarterCapability(ApiModel):
+    label: str
+    description: str = ""
+    spec: AnalyticsSpec
+
+
 class AnalyticsCapabilities(ApiModel):
     metrics: list[MetricCapability]
     dimensions: list[DimensionCapability]
@@ -281,3 +287,5 @@ class AnalyticsCapabilities(ApiModel):
     date_presets: list[DatePresetCapability]
     data_as_of: str | None = None
     data_from: str | None = None
+    # Starter analyses from the pack (analytics_builder.yaml), already checked against it.
+    starters: list[BuilderStarterCapability] = Field(default_factory=list)

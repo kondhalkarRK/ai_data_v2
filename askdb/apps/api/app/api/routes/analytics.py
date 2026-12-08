@@ -58,6 +58,7 @@ from app.semantic.service import SemanticService
 from app.services.analytics.bi import execution as bi_execution
 from app.services.analytics.bi import repository as bi_repository
 from app.services.analytics.bi.service import turn as bi_turn
+from app.services.analytics.builder_pack import load_builder_pack
 from app.services.analytics.runner import AnalyticsService, capabilities_for, inspect_spec
 from app.services.analytics.workspace import (
     get_workspace,
@@ -106,6 +107,18 @@ async def bi_capabilities(
         "advancedEnabled": settings.ask_me_askbi_advanced_enabled,
         "maxQueries": 6,
         "migration": "0014_bi_reports",
+        # Report cards from the pack (analytics_builder.yaml); the question builds the template.
+        "reports": [
+            {
+                "key": r.key,
+                "label": r.label,
+                "question": r.question,
+                "title": r.title,
+                "description": r.description,
+                "icon": r.icon,
+            }
+            for r in load_builder_pack(industry).reports
+        ],
     }
 
 

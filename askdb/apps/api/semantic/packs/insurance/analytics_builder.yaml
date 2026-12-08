@@ -1,0 +1,15 @@
+# Analytics Builder content for this domain (see automotive/analytics_builder.yaml).
+# Insurance has Custom Report starters only; Auto Report · AskBI is automotive.
+version: "1.0"
+
+starters:
+  - label: Premium trend, last 12 months
+    spec: {metrics: [gross_written_premium], dimensions: [month], analysis: trend, datePreset: last_12_months}
+  - label: Premium share by line
+    spec: {metrics: [gross_written_premium], dimensions: [line_of_business], analysis: contribution}
+  - label: Top 10 agents by premium
+    spec: {metrics: [gross_written_premium], dimensions: [agent], analysis: top_n, limit: 10}
+  - label: Claims paid YoY
+    spec: {metrics: [claims_paid], dimensions: [month], analysis: yoy_growth, datePreset: last_12_months}
+
+reports: []

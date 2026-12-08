@@ -8,11 +8,14 @@ SQL is compiled, so an invalid combination never reaches the database.
 from __future__ import annotations
 
 import itertools
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Literal
+
+from pydantic import ValidationError as PydanticValidationError
 
 from app.core.config import Industry
 from app.schemas.analytics import (
@@ -24,17 +27,21 @@ from app.schemas.analytics import (
     AnalyticsOption,
     AnalyticsSpec,
     AnalyticsSuggestion,
+    BuilderStarterCapability,
     DatePresetCapability,
     DimensionCapability,
     FilterDomainCapability,
     MetricCapability,
 )
+from app.services.analytics.builder_pack import load_builder_pack
 from app.services.chat.semantic_analytics import (
     _AUTOMOTIVE_DIMENSIONS,
     _INSURANCE_DIMENSIONS,
     DimensionSpec,
 )
 from app.services.chat.value_dictionary import ValueDomain, domains_for
+
+logger = logging.getLogger(__name__)
 
 MetricKindName = Literal["sum", "count", "distinct", "ratio", "target", "unsupported"]
 TimeRule = Literal["required", "forbidden", "optional"]
@@ -718,7 +725,25 @@ class Catalog:
             date_presets=[DatePresetCapability(id=i, label=label) for i, label in DATE_PRESETS],
             data_as_of=data_as_of,
             data_from=data_from,
+            starters=self.starters(),
         )
+
+    def starters(self) -> list[BuilderStarterCapability]:
+        """Pack starters whose spec validates here (a typo in the pack hides one starter)."""
+        found = []
+        for item in load_builder_pack(self.industry).starters:
+            try:
+                spec = AnalyticsSpec.model_validate(item.spec)
+            except PydanticValidationError:
+                logger.warning("Starter %r has an invalid spec", item.label)
+                continue
+            if self.inspect(spec).valid:
+                found.append(
+                    BuilderStarterCapability(label=item.label, description=item.description, spec=spec)
+                )
+            else:
+                logger.warning("Starter %r doesn't fit the %s pack", item.label, self.industry.value)
+        return found
 
     # -- inspection --
 

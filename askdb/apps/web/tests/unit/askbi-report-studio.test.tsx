@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
-import type { BiPanel, BiPlan, BiReport } from "@nql/shared-types";
+import type { BiPanel, BiPlan, BiReport, BiReportCard } from "@nql/shared-types";
 import { apiClient } from "@/lib/api-client";
 import { ReportFilters, yearOptions } from "@/components/analytics-builder/askbi/report-filters";
 import { ReportCanvas } from "@/components/analytics-builder/askbi/report-canvas";
@@ -21,9 +21,19 @@ const plan: BiPlan = { version: 2, title: "CEO <Sales>", answerKind: "report", a
   { id: "units", title: "Units sold", kind: "kpi", daily: false, grain: null, section: "Key metrics", dateIntent: null, calculation: null, rationale: "Governed", spec: { ...spec, metrics: ["units_sold"] } },
 ] };
 
-it("shows six distinct starters and puts the chosen question in the composer", async () => {
+// Report cards come from the pack via /bi/capabilities; these mirror automotive/analytics_builder.yaml.
+const cards: BiReportCard[] = [
+  { key: "ceo", label: "CEO", question: "Sales Report for CEO", title: "Sales Report for CEO", description: "", icon: "trend" },
+  { key: "cfo", label: "CFO", question: "Financial Sales Briefing for CFO", title: "Financial Sales Briefing for CFO", description: "", icon: "wallet" },
+  { key: "region", label: "Region & dealer", question: "Region & Dealer Performance", title: "Region & Dealer Performance", description: "", icon: "map" },
+  { key: "team", label: "Sales team", question: "Sales Team Performance", title: "Sales Team Performance", description: "", icon: "people" },
+  { key: "portfolio", label: "Vehicle portfolio", question: "Make & Model Comparison", title: "Make & Model Comparison", description: "", icon: "chart" },
+  { key: "lift", label: "Revenue lift", question: LIFT_QUESTION, title: "Revenue Lift", description: "", icon: "target" },
+];
+
+it("shows the pack's report cards and puts the chosen question in the composer", async () => {
   const onExample = vi.fn();
-  render(<ReportCanvas plan={null} results={{}} selected={null} onSelect={vi.fn()} onCommand={vi.fn()} onRetry={vi.fn()} onExample={onExample} busy={false} briefing={[]} liftPercent={10} onLiftPercent={vi.fn()} />);
+  render(<ReportCanvas plan={null} results={{}} selected={null} onSelect={vi.fn()} onCommand={vi.fn()} onRetry={vi.fn()} onExample={onExample} busy={false} briefing={[]} liftPercent={10} onLiftPercent={vi.fn()} cards={cards} />);
   const starters = ["Sales Report for CEO", "Financial Sales Briefing for CFO", "Region & Dealer Performance", "Sales Team Performance", "Make & Model Comparison", "Revenue Lift"];
   for (const question of starters) expect(screen.getByRole("button", { name: new RegExp(question.replace(/[&]/g, "&")) })).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: /Sales Report for CEO/ }));

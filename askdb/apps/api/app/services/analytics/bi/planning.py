@@ -1,159 +1,84 @@
 """Business interpretation and finite validation. Never executes model SQL."""
 
+import calendar
 import json
 import re
-import calendar
 from datetime import date, datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError as ContractError
 
+from app.core.config import Industry
 from app.core.exceptions import ValidationError
 from app.schemas.analytics_workspace import WorkspaceFilter, WorkspaceRequest, WorkspaceSpec
-from app.schemas.bi import BiPanel, BiPlan, BiProposal, BiReportFilter, BiState
+from app.schemas.bi import BiCrossFilter, BiPanel, BiPlan, BiProposal, BiReportFilter, BiState
 from app.services.analytics.bi.llm import BiCompletion, BiProviderError
+from app.services.analytics.builder_pack import ReportPanelTemplate, load_builder_pack
 from app.services.analytics.catalog import Catalog, first_error
 from app.services.analytics.workspace import local_plan, validate_question_dates
 from app.services.security.region_scope import RegionScope, assert_requested_region
 
 PERIODS = ("yesterday", "last week", "this week", "last month", "this month", "last quarter")
 
-LEADERSHIP_PROMPTS = {
-    "sales report for ceo": ("Sales Report for CEO", "last month"),
-    "financial sales briefing for cfo": ("Financial Sales Briefing for CFO", "last month"),
-    "region & dealer performance": ("Region & Dealer Performance", "last month"),
-    "sales team performance": ("Sales Team Performance", "last week"),
-    "make & model comparison": ("Make & Model Comparison", "last month"),
-    "show revenue lift against a 10% target": ("Revenue Lift", "last month"),
-}
+def leadership_questions() -> list[str]:
+    """The report-card questions from the pack (analytics_builder.yaml ``reports``)."""
+    return [r.question for r in load_builder_pack(Industry.AUTOMOTIVE).reports]
+
+
+def _template_spec(panel: ReportPanelTemplate, start: str, end: str) -> WorkspaceSpec:
+    dimensions = panel.dimensions
+    is_time = panel.breakdown == "time"
+    if is_time:
+        analysis, viz, limit = "trend", "line", 35
+    elif len(dimensions) > 1:
+        analysis, viz, limit = "basic", "heatmap", 100
+    elif dimensions:
+        analysis, viz, limit = "top_n", "bar", 10
+    else:
+        analysis, viz, limit = "basic", "kpi", 1
+    return WorkspaceSpec(
+        metrics=[panel.metric],
+        dimensions=dimensions,
+        analysis=analysis,
+        viz=panel.viz or viz,
+        date_preset="custom",
+        date_from=start,
+        date_to=end,
+        limit=panel.limit or limit,
+    )
 
 
 def leadership_plan(question: str, now: datetime) -> BiProposal | None:
-    preset = LEADERSHIP_PROMPTS.get(question.strip().casefold().rstrip(".?!"))
-    if preset is None:
+    template = load_builder_pack(Industry.AUTOMOTIVE).report_for(question)
+    if template is None:
         return None
-    title, period = preset
+    title, period = template.title, template.period
     start, end = period_dates(period, now)
     weekly = period == "last week"
-    definitions = {
-        "Financial Sales Briefing for CFO": [
-            ("Revenue", "revenue", None),
-            ("Average selling price", "average_selling_price", None),
-            ("Revenue trend", "revenue", "time"),
-            ("ASP by make", "average_selling_price", "make"),
-            ("Revenue by region", "revenue", "region"),
-            ("Revenue by dealer", "revenue", "dealer"),
-        ],
-        "Sales Report for CEO": [
-            ("Revenue", "revenue", None),
-            ("Units sold", "units_sold", None),
-            ("Revenue trend", "revenue", "time"),
-            ("Revenue by region", "revenue", "region"),
-            ("Units by make", "units_sold", "make"),
-            ("Units by model", "units_sold", "model"),
-        ],
-        "Revenue Lift": [
-            ("Current revenue", "revenue", None),
-            ("Prior-period revenue", "revenue", None),
-            ("Revenue trend", "revenue", "time"),
-            ("Revenue by region", "revenue", "region"),
-            ("Prior revenue by region", "revenue", "region"),
-            ("Revenue by make", "revenue", "make"),
-        ],
-        "Region & Dealer Performance": [
-            ("Revenue", "revenue", None),
-            ("Units sold", "units_sold", None),
-            ("Revenue by region", "revenue", "region"),
-            ("Units by dealer", "units_sold", "dealer"),
-            ("Revenue trend", "revenue", "time"),
-            ("Region and model mix", "units_sold", "region_model"),
-        ],
-        "Sales Team Performance": [
-            ("Units sold", "units_sold", None),
-            ("Active salespeople", "active_salespeople", None),
-            ("Units trend", "units_sold", "time"),
-            ("Units by salesperson", "units_sold", "salesperson"),
-            ("Orders by dealer", "orders", "dealer"),
-            ("Units by model", "units_sold", "model"),
-        ],
-        "Make & Model Comparison": [
-            ("Units sold", "units_sold", None),
-            ("Average selling price", "average_selling_price", None),
-            ("Units by make", "units_sold", "make"),
-            ("Models by units", "units_sold", "model"),
-            ("ASP by model", "average_selling_price", "model"),
-            ("Revenue trend", "revenue", "time"),
-        ],
-        "Sales Momentum & Model Leaders": [
-            ("Revenue", "revenue", None),
-            ("Orders", "orders", None),
-            ("Revenue trend", "revenue", "time"),
-            ("Units trend", "units_sold", "time"),
-            ("Models by units", "units_sold", "model"),
-            ("Revenue by make", "revenue", "make"),
-        ],
-    }
+    prior_start, prior_end = prior_aligned_period(
+        date.fromisoformat(start), date.fromisoformat(end), "week" if weekly else "month"
+    )
     panels: list[BiPanel] = []
-    for index, (label, metric, breakdown) in enumerate(definitions[title]):
-        is_time = breakdown == "time"
-        dimensions = (
-            (
-                ["month"]
-                if is_time
-                else ["region", "model"]
-                if breakdown == "region_model"
-                else [breakdown]
-            )
-            if breakdown
-            else []
-        )
-        spec = WorkspaceSpec(
-            metrics=[metric],
-            dimensions=dimensions,
-            analysis="trend"
+    for index, item in enumerate(template.panels):
+        is_time = item.breakdown == "time"
+        panel = BiPanel(
+            id=item.id or f"leader-{index + 1}",
+            title=item.title,
+            spec=_template_spec(item, start, end),
+            kind="chart" if item.breakdown else "kpi",
+            grain=("day" if weekly else "week") if is_time else None,
+            section="Key metrics"
+            if not item.breakdown
+            else "Sales movement"
             if is_time
-            else "basic"
-            if breakdown == "region_model"
-            else "top_n"
-            if breakdown
-            else "basic",
-            viz="area"
-            if is_time and index == 2 and title == "Revenue Lift"
-            else "line"
-            if is_time
-            else "heatmap"
-            if breakdown == "region_model"
-            else "treemap"
-            if breakdown == "region" and title == "Financial Sales Briefing for CFO"
-            else "treemap"
-            if breakdown == "make"
-            and title in {"Sales Report for CEO", "Make & Model Comparison", "Revenue Lift"}
-            else "treemap"
-            if breakdown == "model" and title == "Sales Team Performance"
-            else "bar"
-            if breakdown
-            else "kpi",
-            date_preset="custom",
-            date_from=start,
-            date_to=end,
-            limit=35 if is_time else 100 if breakdown == "region_model" or title == "Revenue Lift" and breakdown == "region" else 10 if breakdown else 1,
+            else "Performance breakdown",
+            date_intent=period,
+            rationale="Uses the approved metric definition.",
         )
-        panels.append(
-            BiPanel(
-                id="revenue-lift-baseline" if title == "Revenue Lift" and index == 1 else "revenue-lift-region-baseline" if title == "Revenue Lift" and index == 4 else f"leader-{index + 1}",
-                title=label,
-                spec=spec,
-                kind="chart" if breakdown else "kpi",
-                grain=("day" if weekly else "week") if is_time else None,
-                section="Key metrics"
-                if not breakdown
-                else "Sales movement"
-                if is_time
-                else "Performance breakdown",
-                date_intent=period,
-                rationale="Uses the approved automotive metric definition.",
-            )
-        )
+        if item.prior:
+            panel.spec.date_from, panel.spec.date_to = str(prior_start), str(prior_end)
+            panel.date_intent = None
+        panels.append(panel)
     plan = BiPlan(
         title=title,
         answer_kind="report",
@@ -168,12 +93,8 @@ def leadership_plan(question: str, now: datetime) -> BiProposal | None:
             week_start=date.fromisoformat(start) if weekly else None,
         ),
     )
-    if title == "Revenue Lift":
-        prior_start, prior_end = prior_aligned_period(date.fromisoformat(start), date.fromisoformat(end), "month")
-        for panel in (panels[1], panels[4]):
-            panel.spec.date_from, panel.spec.date_to = str(prior_start), str(prior_end)
-            panel.date_intent = None
-        plan.assumptions.append("Lift targets are scenarios based on the preceding aligned period, not forecasts.")
+    if template.assumption:
+        plan.assumptions.append(template.assumption)
     return BiProposal(
         kind="answer",
         plan=plan,
@@ -207,8 +128,81 @@ def prior_aligned_period(start: date, end: date, period: str) -> tuple[date, dat
     return prior_start, min(prior_full_end, prior_start + (end - start))
 
 
+def _same_field(domain: str, field: str, catalog: Catalog | None = None) -> bool:
+    """"make", "Make" and "brand" name the same filter field."""
+    if domain.casefold() == field.casefold():
+        return True
+    if catalog is None:
+        return False
+    first, second = catalog.domain(domain), catalog.domain(field)
+    return first is not None and first == second
+
+
+def clear_cross_filter(plan: BiPlan) -> BiPlan:
+    """Undo a cross-filter: restore each panel's own filters on that field."""
+    if plan.cross_filter is None:
+        return plan
+    updated = plan.model_copy(deep=True)
+    cross = updated.cross_filter
+    assert cross is not None
+    for panel in updated.panels:
+        if panel.id == cross.panel_id:
+            continue
+        panel.spec.filters = [
+            f for f in panel.spec.filters if not _same_field(f.domain, cross.domain)
+        ] + cross.saved.get(panel.id, [])
+    updated.cross_filter = None
+    return updated
+
+
+def apply_cross_filter(
+    plan: BiPlan, panel_id: str | None, value: str | None, catalog: Catalog
+) -> tuple[BiPlan, str]:
+    """Filter every other panel to a value clicked in ``panel_id`` (empty value clears).
+
+    The clicked panel keeps showing all its values, with the chosen one highlighted. Panels
+    whose metric can't be sliced by that field are left unchanged and named in the answer.
+    """
+    base = clear_cross_filter(plan)
+    if not value or not value.strip():
+        return base, "Cleared the cross-filter. Every panel shows the report scope again."
+    source = next((p for p in base.panels if p.id == panel_id), None)
+    if source is None:
+        raise ValidationError("Click a value in a chart to filter the other panels.")
+    categories = [d for d in map(catalog.dimension, source.spec.dimensions) if d and not d.time]
+    dimension = categories[0] if categories else None
+    domain = catalog.domain_for_dimension(dimension.id) if dimension else None
+    if dimension is None or domain is None:
+        raise ValidationError("This chart's values can't filter other panels.")
+    label = dimension.label
+    # Filters name the field the way report filters do (the dimension id, e.g. "make").
+    field = dimension.id
+    saved: dict[str, list[WorkspaceFilter]] = {}
+    skipped: list[str] = []
+    for panel in base.panels:
+        if panel.id == source.id:
+            continue
+        if not catalog.domain_fits(domain, catalog.metric(panel.spec.metrics[0])):
+            skipped.append(panel.title)
+            continue
+        own = [f for f in panel.spec.filters if _same_field(f.domain, field, catalog)]
+        if own:
+            saved[panel.id] = own
+        panel.spec.filters = [
+            f for f in panel.spec.filters if not _same_field(f.domain, field, catalog)
+        ] + [WorkspaceFilter(domain=field, values=[value.strip()])]
+    base.cross_filter = BiCrossFilter(
+        panel_id=source.id, domain=field, value=value.strip(), label=label, saved=saved
+    )
+    answer = f"Filtered the other panels to {label}: {value.strip()}."
+    if skipped:
+        answer += f" Not applicable to: {', '.join(skipped)}."
+    return base, answer
+
+
 def apply_report_filter(plan: BiPlan, selection: BiReportFilter, *, today: date | None = None) -> BiPlan:
     """Apply one explicit date/make scope to every panel; no model call or SQL input."""
+    plan = clear_cross_filter(plan)
     if selection.period == "year":
         start, end = date(selection.year, 1, 1), date(selection.year, 12, 31)
     elif selection.period == "month":
@@ -500,6 +494,8 @@ async def propose(
         try:
             candidate = BiProposal.model_validate_json(raw)
             if candidate.plan:
+                # Cross-filters come from clicks only; filters the AI meant are in panel specs.
+                candidate.plan.cross_filter = None
                 validate(candidate.plan, catalog, scope)
                 validate_interpretation(candidate.plan, context_question, state.plan, selected, now)
             return candidate
