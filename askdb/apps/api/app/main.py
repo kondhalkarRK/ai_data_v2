@@ -84,9 +84,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.rag_worker = rag_worker
         await rag_worker.start_background()
         logger.info("in-process RAG worker started")
+    delivery_scheduler = None
+    if settings.delivery_configured:
+        from app.services.analytics.bi.delivery import DeliveryScheduler
+
+        delivery_scheduler = DeliveryScheduler(settings, registry, app.state.semantic_service)
+        delivery_scheduler.start()
+        logger.info("scheduled report delivery started")
     try:
         yield
     finally:
+        if delivery_scheduler is not None:
+            await delivery_scheduler.stop()
         if rag_worker is not None:
             await rag_worker.stop()
         if warmup is not None and not warmup.done():

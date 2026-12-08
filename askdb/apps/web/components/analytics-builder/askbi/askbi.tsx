@@ -10,6 +10,7 @@ import { useRegionAccess } from "@/hooks/use-session";
 import { ConversationPanel } from "./conversation-panel";
 import { ReportCanvas } from "./report-canvas";
 import { ReportFilters } from "./report-filters";
+import { ScheduleDialog } from "./schedule-dialog";
 import { reportScopeSpec } from "./revenue-lift";
 import { createOutlookDraft, getOutlookToken, outlookConfigured, prepareOutlookAuth } from "./outlook-draft";
 import { createReportSnapshot, copyReportImage, downloadReportImages } from "./report-export";
@@ -136,6 +137,7 @@ export function AskBI({ incoming = null }: { incoming?: AskBIIncoming | null } =
             {!outlookConfigured() && <p className="max-w-64 px-2 pb-1 pt-1.5 text-[10px] leading-snug text-muted-foreground">Outlook drafts with charts need a Microsoft Entra connection.</p>}
           </DropdownMenu.Content></DropdownMenu.Portal>
         </DropdownMenu.Root>}
+        {plan && <ScheduleDialog reportId={bi.report?.id ?? null} reportTitle={plan.title} saved={Boolean(bi.report?.saved)} onSave={() => bi.command("save")} />}
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild><Button variant="ghost" aria-label="More report actions" disabled={busy}><MoreHorizontal className="size-4" /></Button></DropdownMenu.Trigger>
           <DropdownMenu.Portal><DropdownMenu.Content align="end" sideOffset={4} className={overlay.dropdown}>

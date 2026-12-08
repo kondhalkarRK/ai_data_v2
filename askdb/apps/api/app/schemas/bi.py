@@ -1,7 +1,7 @@
 """Versioned automotive BI contracts. No client SQL or permission fields."""
 
-from datetime import date
-from typing import Literal
+from datetime import date, datetime
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import Field, model_validator
@@ -170,6 +170,59 @@ class BiReportFilter(StrictModel):
         if self.region is not None and not self.region.strip():
             self.region = None
         return self
+
+
+class ReportScheduleIn(StrictModel):
+    """Email a saved report on a schedule. Times are in ``timezone``."""
+
+    cadence: Literal["daily", "weekly", "monthly"]
+    weekday: int | None = Field(default=None, ge=0, le=6)  # 0 = Monday
+    day_of_month: int | None = Field(default=None, ge=1, le=28)
+    time_of_day: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    timezone: str = Field(min_length=1, max_length=64)
+    recipients: list[Annotated[str, Field(max_length=320)]] = Field(min_length=1, max_length=100)
+    subject: str | None = Field(default=None, max_length=200)
+    enabled: bool = True
+
+
+class ReportScheduleUpdate(StrictModel):
+    enabled: bool | None = None
+    recipients: list[Annotated[str, Field(max_length=320)]] | None = Field(
+        default=None, min_length=1, max_length=100
+    )
+
+
+class ReportScheduleView(StrictModel):
+    id: UUID
+    report_id: UUID
+    cadence: str
+    weekday: int | None
+    day_of_month: int | None
+    time_of_day: str
+    timezone: str
+    recipients: list[str]
+    subject: str
+    enabled: bool
+    next_run_at: datetime
+    last_run_at: datetime | None
+    last_status: str | None
+    last_error: str | None
+
+
+class ReportDeliveryView(StrictModel):
+    id: UUID
+    trigger: str
+    status: str
+    recipients: list[str]
+    error: str | None
+    created_at: datetime
+
+
+class DeliverySettingsView(StrictModel):
+    configured: bool
+    allowed_domains: list[str]
+    max_recipients: int
+    timezone: str
 
 
 class BiRunRequest(StrictModel):

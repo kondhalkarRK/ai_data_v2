@@ -28,6 +28,7 @@ from app.models.knowledge import (
 from app.models.refresh_token import RefreshToken
 from app.models.region_access import UserRegionAccess
 from app.models.reliability import DqRuleRun, DqRuleSetting, DqScoreSnapshot
+from app.models.report_schedule import ReportDelivery, ReportSchedule
 from app.models.user import User
 
 __all__ = [
@@ -62,6 +63,8 @@ __all__ = [
     "LoginAudit",
     "QueryHistory",
     "RefreshToken",
+    "ReportDelivery",
+    "ReportSchedule",
     "Role",
     "SavedAnalysis",
     "SavedQuestion",

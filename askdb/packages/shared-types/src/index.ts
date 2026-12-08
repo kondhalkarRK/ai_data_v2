@@ -752,6 +752,37 @@ export interface BiPlan {
   reportFilter?: BiReportFilter | null;
   crossFilter?: BiCrossFilter | null;
 }
+/** Scheduled email of a saved AskBI report (sent over SMTP as the report owner). */
+export interface ReportSchedule {
+  id: string;
+  reportId: string;
+  cadence: "daily" | "weekly" | "monthly";
+  weekday: number | null;
+  dayOfMonth: number | null;
+  timeOfDay: string;
+  timezone: string;
+  recipients: string[];
+  subject: string;
+  enabled: boolean;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  lastStatus: "sent" | "failed" | "skipped" | null;
+  lastError: string | null;
+}
+export interface ReportDelivery {
+  id: string;
+  trigger: "schedule" | "manual";
+  status: "sent" | "failed" | "skipped";
+  recipients: string[];
+  error: string | null;
+  createdAt: string;
+}
+export interface DeliverySettings {
+  configured: boolean;
+  allowedDomains: string[];
+  maxRecipients: number;
+  timezone: string;
+}
 /** A value clicked in one panel that filters the other panels. */
 export interface BiCrossFilter {
   panelId: string;

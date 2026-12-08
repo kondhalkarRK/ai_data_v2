@@ -17,13 +17,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.exceptions import ConflictError, ValidationError
-from app.schemas.analytics import AnalyticsInsights
+from app.schemas.analytics import AnalyticsInsights, AnalyticsRunResponse
 from app.schemas.analytics_workspace import WorkspaceRunResponse
 from app.schemas.bi import BiNarration, BiNarrationRequest, BiPanel, BiRunRequest, BiState
 from app.services.analytics.bi.advanced import compile_advanced
 from app.services.analytics.bi.llm import BiCompletion, BiProviderError
 from app.services.analytics.bi.planning import data_key, validate
 from app.services.analytics.bi.repository import context, owned, scope_key
+from app.services.analytics.catalog import Catalog
 from app.services.analytics.runner import AnalyticsService
 from app.services.executive.dashboard import QueryMeter, semantic_revision
 from app.services.security.region_scope import RegionScope
@@ -164,13 +165,34 @@ async def run(
     meter = QueryMeter(original)
     base._analytics = cast(AsyncConnection, meter)
     try:
+        result = await execute_panel(base, catalog, scope, panel, state.advanced_sql)
+        result.meta["reportRevision"] = row.revision
+        return WorkspaceRunResponse(
+            result=result,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            query_count=meter.count,
+            evidence=sign(base, scope, row.id, row.revision, panel, result.meta["evidenceFacts"]),
+        )
+    finally:
+        base._analytics = original
+
+
+async def execute_panel(
+    base: AnalyticsService,
+    catalog: Catalog,
+    scope: RegionScope,
+    panel: BiPanel,
+    advanced_sql: dict[str, str],
+) -> AnalyticsRunResponse:
+    """Run one validated report panel with the governed builder (screen and scheduled email)."""
+    try:
         async with asyncio.timeout(base._settings.askwiz_run_timeout_seconds):
             await validate_values(base, [panel])
             override = None
             if panel.calculation:
                 if not base._settings.ask_me_askbi_advanced_enabled:
                     raise ValidationError("Advanced benchmarks are disabled.")
-                override = compile_advanced(panel, catalog, state.advanced_sql.get(panel.id, ""))
+                override = compile_advanced(panel, catalog, advanced_sql.get(panel.id, ""))
                 await base._prepare()
                 explained = await base._analytics.execute(
                     text("EXPLAIN (FORMAT JSON) " + override.sql)
@@ -187,38 +209,30 @@ async def run(
                 include_drivers=False,
                 query_override=override,
             )
-        result.sql = scope.apply_sql(result.sql, base._industry)
-        if panel.spec.date_to and panel.spec.date_to >= str(
-            datetime.now(ZoneInfo(base._settings.askwiz_timezone)).date()
-        ):
-            result.meta.setdefault("warnings", []).append(
-                "The current business day may be incomplete; this is not a same-hour comparison."
-            )
-        result.meta["queryFingerprint"] = fingerprint(panel)
-        result.meta["reportRevision"] = row.revision
-        result.meta["grain"] = panel.grain
-        if panel.spec.dimensions and len(result.rows) >= panel.spec.limit:
-            result.meta.setdefault("notes", []).append(
-                "The display limit was reached. These rows may not include every matching group."
-            )
-        result.meta["evidenceFacts"] = fact_rows(panel, result)
-        # Generic legacy narration may aggregate returned groups. BI uses facts
-        # about this result directly, never a sum of ASP or distinct counts.
-        factual = " ".join(fact["text"] for fact in result.meta["evidenceFacts"][:2])
-        result.insights = AnalyticsInsights(executive=factual, analyst=factual)
-        return WorkspaceRunResponse(
-            result=result,
-            elapsed_ms=(time.perf_counter() - started) * 1000,
-            query_count=meter.count,
-            evidence=sign(base, scope, row.id, row.revision, panel, result.meta["evidenceFacts"]),
-        )
     except TimeoutError as exc:
         raise ValidationError(
             "This panel exceeded its processing timeout. Narrow its scope and retry.",
             code="query_timeout",
         ) from exc
-    finally:
-        base._analytics = original
+    result.sql = scope.apply_sql(result.sql, base._industry)
+    if panel.spec.date_to and panel.spec.date_to >= str(
+        datetime.now(ZoneInfo(base._settings.askwiz_timezone)).date()
+    ):
+        result.meta.setdefault("warnings", []).append(
+            "The current business day may be incomplete; this is not a same-hour comparison."
+        )
+    result.meta["queryFingerprint"] = fingerprint(panel)
+    result.meta["grain"] = panel.grain
+    if panel.spec.dimensions and len(result.rows) >= panel.spec.limit:
+        result.meta.setdefault("notes", []).append(
+            "The display limit was reached. These rows may not include every matching group."
+        )
+    result.meta["evidenceFacts"] = fact_rows(panel, result)
+    # Generic legacy narration may aggregate returned groups. BI uses facts
+    # about this result directly, never a sum of ASP or distinct counts.
+    factual = " ".join(fact["text"] for fact in result.meta["evidenceFacts"][:2])
+    result.insights = AnalyticsInsights(executive=factual, analyst=factual)
+    return result
 
 
 def verify(

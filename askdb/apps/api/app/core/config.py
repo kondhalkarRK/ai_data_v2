@@ -105,6 +105,27 @@ class Settings(BaseSettings):
     askwiz_timezone: str = "Asia/Kolkata"
     askwiz_run_timeout_seconds: int = Field(default=20, ge=5, le=60)
 
+    # --- scheduled report delivery (AskBI reports by email over SMTP) --------------
+    # Off unless enabled and an SMTP host and sender are set. Reports run as their owner,
+    # with the owner's current region access, at send time.
+    scheduled_delivery_enabled: bool = False
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: SecretStr = SecretStr("")
+    smtp_from: str = ""
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+    smtp_timeout_seconds: float = Field(default=20, ge=1, le=120)
+    # Comma-separated domains recipients may use (e.g. "example.com,example.in").
+    # Empty = only the owner's own email domain, so data can't be mailed outside it.
+    smtp_allowed_recipient_domains: str = ""
+    delivery_max_recipients: int = Field(default=20, ge=1, le=100)
+    delivery_poll_seconds: int = Field(default=60, ge=10, le=3600)
+
+    @property
+    def delivery_configured(self) -> bool:
+        return bool(self.scheduled_delivery_enabled and self.smtp_host and self.smtp_from)
+
     # --- databases ---------------------------------------------------------
     app_database_url: str = "postgresql+psycopg://askdb_app:askdb_app@localhost:5432/askdb_app"
     # Runtime analytics URLs must stay SELECT-only (askdb_reader).

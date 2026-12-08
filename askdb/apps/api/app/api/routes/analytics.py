@@ -53,10 +53,16 @@ from app.schemas.bi import (
     BiReport,
     BiRunRequest,
     BiTurnRequest,
+    DeliverySettingsView,
+    ReportDeliveryView,
+    ReportScheduleIn,
+    ReportScheduleUpdate,
+    ReportScheduleView,
 )
 from app.semantic.service import SemanticService
 from app.services.analytics.bi import execution as bi_execution
 from app.services.analytics.bi import repository as bi_repository
+from app.services.analytics.bi import schedules as bi_schedules
 from app.services.analytics.bi.service import turn as bi_turn
 from app.services.analytics.builder_pack import load_builder_pack
 from app.services.analytics.runner import AnalyticsService, capabilities_for, inspect_spec
@@ -221,6 +227,72 @@ async def bi_narrate(
     report_id: uuid.UUID, body: BiNarrationRequest, service: AnalyticsServiceDep
 ) -> BiNarration:
     return await bi_execution.narrate(service, report_id, body)
+
+
+# --- scheduled report email (SMTP) -------------------------------------------------------
+
+
+@router.get("/bi/delivery-settings", response_model=DeliverySettingsView)
+async def bi_delivery_settings(service: AnalyticsServiceDep) -> DeliverySettingsView:
+    await bi_repository.context(service)
+    return bi_schedules.settings_view(service)
+
+
+@router.get("/bi/reports/{report_id}/schedules", response_model=list[ReportScheduleView])
+async def bi_schedules_list(
+    report_id: uuid.UUID, service: AnalyticsServiceDep
+) -> list[ReportScheduleView]:
+    return await bi_schedules.list_schedules(service, report_id)
+
+
+@router.post(
+    "/bi/reports/{report_id}/schedules",
+    response_model=ReportScheduleView,
+    status_code=201,
+    dependencies=[Depends(verify_csrf)],
+)
+async def bi_schedule_create(
+    report_id: uuid.UUID, body: ReportScheduleIn, service: AnalyticsServiceDep
+) -> ReportScheduleView:
+    return await bi_schedules.create(service, report_id, body)
+
+
+@router.patch(
+    "/bi/schedules/{schedule_id}",
+    response_model=ReportScheduleView,
+    dependencies=[Depends(verify_csrf)],
+)
+async def bi_schedule_update(
+    schedule_id: uuid.UUID, body: ReportScheduleUpdate, service: AnalyticsServiceDep
+) -> ReportScheduleView:
+    return await bi_schedules.update(service, schedule_id, body)
+
+
+@router.delete(
+    "/bi/schedules/{schedule_id}", status_code=204, dependencies=[Depends(verify_csrf)]
+)
+async def bi_schedule_delete(schedule_id: uuid.UUID, service: AnalyticsServiceDep) -> None:
+    await bi_schedules.remove(service, schedule_id)
+
+
+@router.get("/bi/schedules/{schedule_id}/deliveries", response_model=list[ReportDeliveryView])
+async def bi_schedule_deliveries(
+    schedule_id: uuid.UUID, service: AnalyticsServiceDep
+) -> list[ReportDeliveryView]:
+    return await bi_schedules.deliveries(service, schedule_id)
+
+
+@router.post(
+    "/bi/schedules/{schedule_id}/send",
+    response_model=ReportDeliveryView,
+    dependencies=[Depends(verify_csrf)],
+)
+async def bi_schedule_send(
+    schedule_id: uuid.UUID,
+    service: AnalyticsServiceDep,
+    registry: Annotated[DatabaseRegistry, Depends(get_registry)],
+) -> ReportDeliveryView:
+    return await bi_schedules.send_now(service, schedule_id, registry)
 
 
 @router.post(
