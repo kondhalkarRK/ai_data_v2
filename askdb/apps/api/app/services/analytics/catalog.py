@@ -290,6 +290,31 @@ ANALYSES: tuple[AnalysisDef, ...] = (
         additive_only=True,
     ),
     AnalysisDef(
+        "pareto",
+        "Pareto / ABC",
+        "Distribution",
+        "The 80/20 view: values sorted by size with cumulative share, classed A (first 80% of "
+        "the total), B (next 15%) and C (the rest).",
+        "One business dimension, no time dimension; a total-type metric.",
+        time="forbidden",
+        min_categories=1,
+        max_categories=1,
+        max_dimensions=1,
+        additive_only=True,
+    ),
+    AnalysisDef(
+        "quartiles",
+        "Quartiles & percentile",
+        "Distribution",
+        "Places every value in a quartile (1 = top 25%) with its percentile, to see who leads, "
+        "who trails and how wide the spread is.",
+        "One business dimension, no time dimension.",
+        time="forbidden",
+        min_categories=1,
+        max_categories=1,
+        max_dimensions=1,
+    ),
+    AnalysisDef(
         "running_total",
         "Running total",
         "Running",
@@ -326,6 +351,17 @@ ANALYSES: tuple[AnalysisDef, ...] = (
         "Growth",
         "Change against the same period last year.",
         "A time dimension.",
+        time="required",
+        max_categories=1,
+        max_dimensions=2,
+    ),
+    AnalysisDef(
+        "indexed_trend",
+        "Indexed growth (start = 100)",
+        "Growth",
+        "Rebases every series to 100 in the first period, so values of very different size can "
+        "be compared on growth alone (e.g. brands' trajectories).",
+        "A time dimension; optionally one business dimension to compare.",
         time="required",
         max_categories=1,
         max_dimensions=2,
@@ -369,6 +405,18 @@ ANALYSES: tuple[AnalysisDef, ...] = (
         min_categories=1,
         max_categories=2,
         max_dimensions=2,
+    ),
+    AnalysisDef(
+        "outliers",
+        "Outliers (z-score)",
+        "Variance",
+        "How unusual each value is against the average, in standard deviations; 2 or more "
+        "either way is flagged as an outlier.",
+        "One business dimension, no time dimension.",
+        time="forbidden",
+        min_categories=1,
+        max_categories=1,
+        max_dimensions=1,
     ),
     AnalysisDef(
         "divergence",
@@ -716,6 +764,11 @@ class Catalog:
                     group=a.group,
                     description=a.description,
                     requirement=a.requirement,
+                    time=a.time,
+                    min_categories=a.min_categories,
+                    max_categories=a.max_categories,
+                    max_dimensions=a.max_dimensions,
+                    additive_only=a.additive_only,
                 )
                 for a in ANALYSES
                 if (a.id not in AUTOMOTIVE_ONLY_ANALYSES or self.industry is Industry.AUTOMOTIVE)
@@ -983,10 +1036,15 @@ class Catalog:
                         value="top_n_per_group",
                     )
                 )
-            else:
+            elif analysis.id in {"growth_contribution", "divergence"}:
                 message = (
                     f"{label} compares the selected period with the one before it, so it doesn't "
                     f"need {time.label}. Use the date filter to choose the period."
+                )
+            else:
+                message = (
+                    f"{label} looks across the whole selected period, so it can't also split by "
+                    f"{time.label}. Use the date filter to choose the period."
                 )
             return AnalyticsIssue(code="time_not_allowed", message=message, fixes=fixes)
         if analysis.id == "top_n_per_group" and len(sel.dimensions) != 2:

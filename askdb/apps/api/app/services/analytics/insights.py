@@ -52,6 +52,10 @@ def build_narration(ctx: InsightContext) -> Narration | None:
         "actual_vs_forecast": _actual_vs_forecast,
         "top_n_per_group": _per_group,
         "above_average": _above_average,
+        "pareto": _pareto,
+        "quartiles": _quartiles,
+        "outliers": _outliers,
+        "indexed_trend": _indexed,
     }.get(q.analysis)
     if handler is None:
         if q.time_column and not q.category_columns:
@@ -616,6 +620,94 @@ def _above_average(ctx: InsightContext) -> Narration | None:
     summary += f"; {lead[0]} is furthest ahead at {f.value(lead[1] or 0)}"
     summary += f" ({lead[2]:+.0f}% vs average)." if lead[2] is not None else "."
     return Narration(summary=summary)
+
+
+def _pareto(ctx: InsightContext) -> Narration | None:
+    q = ctx.query
+    total = len(ctx.rows)
+    a_rows = [r for r in ctx.rows if r.get("abc_class") == "A"]
+    if not total or not a_rows:
+        return None
+    share = _num(a_rows[-1].get("cumulative_share_pct"))
+    b_count = sum(1 for r in ctx.rows if r.get("abc_class") == "B")
+    lead = ", ".join(_cat_label(r, q.category_columns) for r in a_rows[:3])
+    summary = (
+        f"{len(a_rows)} of {total} values ({100 * len(a_rows) / total:.0f}%) make up "
+        f"{share:.0f}% of {ctx.metric_label.lower()}"
+        if share is not None
+        else f"{len(a_rows)} of {total} values are class A"
+    )
+    summary += f", led by {lead}."
+    highlights = [f"Class B: {b_count} values; class C: {total - len(a_rows) - b_count} values."]
+    return Narration(summary=summary, highlights=highlights)
+
+
+def _quartiles(ctx: InsightContext) -> Narration | None:
+    q = ctx.query
+    f = _Fmt(q.metric_format)
+    m = q.metric_column
+    values = [(r, _num(r.get(m))) for r in ctx.rows]
+    values = [(r, v) for r, v in values if v is not None]
+    if len(values) < 4:
+        return None
+    top = [r for r, _ in values if r.get("quartile") == 1]
+    bottom = [r for r, _ in values if r.get("quartile") == 4]
+    top_sum = sum(v for r, v in values if r.get("quartile") == 1)
+    bottom_sum = sum(v for r, v in values if r.get("quartile") == 4)
+    summary = (
+        f"The top quartile ({len(top)} values) totals {f.value(top_sum)}; "
+        f"the bottom quartile ({len(bottom)} values) totals {f.value(bottom_sum)}."
+    )
+    highlights = [
+        f"Highest: {_cat_label(values[0][0], q.category_columns)} at {f.value(values[0][1] or 0)}; "
+        f"lowest: {_cat_label(values[-1][0], q.category_columns)} at {f.value(values[-1][1] or 0)}."
+    ]
+    return Narration(summary=summary, highlights=highlights)
+
+
+def _outliers(ctx: InsightContext) -> Narration | None:
+    q = ctx.query
+    flagged = [r for r in ctx.rows if str(r.get("outlier_flag", "")).endswith("outlier")]
+    if not flagged:
+        return Narration(
+            summary=f"No value of {ctx.metric_label.lower()} is 2 or more standard deviations "
+            "from the average; the spread is fairly even."
+        )
+    parts = []
+    for r in flagged[:3]:
+        z = _num(r.get("z_score"))
+        direction = "above" if (z or 0) > 0 else "below"
+        parts.append(f"{_cat_label(r, q.category_columns)} ({abs(z or 0):.1f} sd {direction})")
+    summary = f"{len(flagged)} outlier{'s' if len(flagged) != 1 else ''}: {', '.join(parts)}."
+    return Narration(summary=summary)
+
+
+def _indexed(ctx: InsightContext) -> Narration | None:
+    q = ctx.query
+    t = q.time_column
+    index = q.value_column
+    if not t or not index:
+        return None
+    latest: dict[str, tuple[Any, float]] = {}
+    for r in ctx.rows:
+        value = _num(r.get(index))
+        if value is None:
+            continue
+        key = _cat_label(r, q.category_columns) if q.category_columns else ctx.metric_label
+        latest[key] = (r.get(t), value)
+    if not latest:
+        return None
+    ranked = sorted(latest.items(), key=lambda item: item[1][1], reverse=True)
+    name, (period, value) = ranked[0]
+    summary = (
+        f"{name} is at {value:.0f} by {_period(period, q.time_grain)} "
+        f"({value - 100:+.0f}% since the start)."
+    )
+    highlights = []
+    if len(ranked) > 1:
+        low_name, (_p, low_value) = ranked[-1]
+        highlights.append(f"Slowest: {low_name} at {low_value:.0f} ({low_value - 100:+.0f}%).")
+    return Narration(summary=summary, highlights=highlights)
 
 
 def _driver_lines(ctx: InsightContext) -> list[str]:

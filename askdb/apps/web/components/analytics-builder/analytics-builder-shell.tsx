@@ -22,8 +22,10 @@ import {
   BarChart3,
   Boxes,
   Calendar,
+  Check,
   CheckCircle2,
   ChevronDown,
+  LayoutGrid,
   Code2,
   Copy,
   ShieldCheck,
@@ -45,9 +47,7 @@ import {
   Play,
   RotateCcw,
   Save,
-  Search,
   SlidersHorizontal,
-  Sparkles,
   Table2,
   Trash2,
   TrendingUp,
@@ -56,16 +56,27 @@ import {
 import Link from "next/link";
 import * as React from "react";
 
+import { AnalysisGallery } from "@/components/analytics-builder/analysis-gallery";
+import { FieldPicker, SearchBox } from "@/components/analytics-builder/field-picker";
+import {
+  type AnalysisCap,
+  type DimensionSlot,
+  assignSlots,
+  dimensionsFromSlots,
+  fitToAnalysis,
+  nextMissing,
+  recipeFor,
+  timeDimensionIds,
+} from "@/components/analytics-builder/recipe";
+import { RecipeJoin, RecipeSlot } from "@/components/analytics-builder/recipe-slot";
 import { MatrixHeatmap, PivotTable, Treemap, categoryColumns } from "@/components/analytics-builder/viz";
 import { InsightSummary } from "@/components/chat/insight-summary";
 import { ResultChart, type ChartKind } from "@/components/chat/result-chart";
 import type { InsightDepth, NarrationSections } from "@/components/chat/types";
-import { ModulePanel } from "@/components/shell/module-chrome";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   EMPTY_SPEC,
-  useAnalyticsAssist,
   useAnalyticsCapabilities,
   useAnalyticsInspect,
   useAnalyticsRun,
@@ -73,6 +84,7 @@ import {
   useSavedAnalysisMutations,
 } from "@/hooks/use-analytics";
 import {
+  COMPARABLE_ANALYSES_IDS,
   DATE_PRESETS,
   LIMITED_ANALYSES,
   SINGLE_METRIC_ANALYSES,
@@ -90,12 +102,14 @@ import { useRegionAccess } from "@/hooks/use-session";
 import { ApiError } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 
+/** "pivot" is a table layout (rows × columns), drawn in the browser from the table result. */
 const VIZ_OPTIONS: Array<{
-  id: AnalyticsVizKind;
+  id: AnalyticsVizKind | "pivot";
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: "table", label: "Table", icon: Table2 },
+  { id: "pivot", label: "Pivot", icon: LayoutGrid },
   { id: "bar", label: "Bar", icon: BarChart3 },
   { id: "line", label: "Line", icon: LineChart },
   { id: "area", label: "Area", icon: TrendingUp },
@@ -105,15 +119,6 @@ const VIZ_OPTIONS: Array<{
   { id: "treemap", label: "Treemap", icon: Boxes },
 ];
 
-const COMPOSER_TABS = [
-  { id: "metrics" as const, label: "Metrics", hint: "What to measure", icon: Gauge },
-  { id: "dimensions" as const, label: "Dimensions", hint: "How to split it", icon: Layers },
-  { id: "advanced" as const, label: "Advanced Analytics", hint: "Ranking, growth, targets", icon: SlidersHorizontal },
-];
-
-type ComposerTab = (typeof COMPOSER_TABS)[number]["id"];
-
-const ANALYSIS_GROUP_ORDER = ["Basics", "Ranking", "Distribution", "Running", "Moving", "Growth", "Variance"];
 const WINDOW_OPTIONS = [3, 6, 12];
 const RANK_METHODS: Array<{ id: NonNullable<AnalyticsSpec["rankMethod"]>; label: string; hint: string }> = [
   { id: "rank", label: "Rank", hint: "Ties share a rank; the next rank is skipped (1, 1, 3)" },
@@ -144,7 +149,7 @@ function specKey(spec: AnalyticsSpec): string {
 const HISTORY_LIMIT = 30;
 const TIME_DIMENSIONS = new Set(["month", "quarter", "year"]);
 /** Analyses the API can add previous-period values to (see runner COMPARABLE_ANALYSES). */
-export const COMPARABLE_ANALYSES = new Set<AnalyticsAnalysisKind>(["basic", "breakdown", "comparison", "top_n", "bottom_n"]);
+export const COMPARABLE_ANALYSES = COMPARABLE_ANALYSES_IDS;
 const COMPARE_OPTIONS: Array<{ id: AnalyticsCompareTo; label: string }> = [
   { id: "previous_period", label: "vs period before" },
   { id: "previous_year", label: "vs same period last year" },
@@ -287,8 +292,9 @@ export function AnalyticsBuilderShell({
     past: [],
     future: [],
   });
-  const [aiPrompt, setAiPrompt] = React.useState("");
   const [sqlOpen, setSqlOpen] = React.useState(false);
+  // Table drawn as rows × columns (needs two dimensions).
+  const [pivot, setPivot] = React.useState(false);
   const [result, setResult] = React.useState<AnalyticsRunResponse | null>(null);
   const [previewTab, setPreviewTab] = React.useState<"chart" | "table" | "narration">("chart");
   const [error, setError] = React.useState<string | null>(null);
@@ -296,16 +302,14 @@ export function AnalyticsBuilderShell({
   const [flash, setFlash] = React.useState<string | null>(null);
   const [activeAnalysisId, setActiveAnalysisId] = React.useState<string | null>(null);
   const [saveTitle, setSaveTitle] = React.useState("");
-  const [composerTab, setComposerTab] = React.useState<ComposerTab>("metrics");
+  // Which recipe field's picker is open (metric, a dimension slot, date, compare…).
+  const [openSlot, setOpenSlot] = React.useState<string | null>(null);
   const [showFilters, setShowFilters] = React.useState(Boolean(sharedSpec?.filters.length || sharedSpec?.valueFilter));
   const [focusDomain, setFocusDomain] = React.useState<string | null>(null);
   // The spec that produced the result on screen, so edits after a run are visibly "not run yet".
   const [resultSpec, setResultSpec] = React.useState<AnalyticsSpec | null>(null);
-  // How the AI read the last "Populate builder" prompt; stays until the next prompt or Clear.
-  const [aiReading, setAiReading] = React.useState<{ prompt: string; explanation: string; spec: AnalyticsSpec } | null>(null);
 
   const run = useAnalyticsRun();
-  const assist = useAnalyticsAssist();
   const mutations = useSavedAnalysisMutations();
   const capsQuery = useAnalyticsCapabilities();
   const caps = capsQuery.data;
@@ -350,7 +354,6 @@ export function AnalyticsBuilderShell({
     new Map((items ?? []).map((item) => [item.id, item]));
   const metricOptions = React.useMemo(() => optionMap(report?.metrics), [report]);
   const dimensionOptions = React.useMemo(() => optionMap(report?.dimensions), [report]);
-  const analysisOptions = React.useMemo(() => optionMap(report?.analyses), [report]);
   const starters = React.useMemo(() => startersFor(caps), [caps]);
 
   const errors = (report?.issues ?? []).filter((issue) => issue.severity === "error");
@@ -367,7 +370,6 @@ export function AnalyticsBuilderShell({
   const effectiveViz = result?.recommendedViz ?? recommendViz(spec);
   const singleMetric = SINGLE_METRIC_ANALYSES.has(spec.analysis);
   const stale = Boolean(result && resultSpec && specKey(resultSpec) !== specKey(spec));
-  const aiEdited = Boolean(aiReading && specKey(aiReading.spec) !== specKey(spec));
   const totalColumns = React.useMemo(() => {
     if (!TOTAL_ANALYSES.has((resultSpec ?? spec).analysis)) return new Set<string>();
     const additive = new Set((caps?.metrics ?? []).filter((m) => m.additive).map((m) => m.id));
@@ -493,9 +495,9 @@ export function AnalyticsBuilderShell({
       setFocusDomain(fix.value ?? null);
       return;
     }
-    update((prev) => applyFix(prev, fix));
-    if (fix.action === "add_dimension") setComposerTab("dimensions");
-    if (fix.action === "set_analysis") setComposerTab("advanced");
+    const target = fix.action === "set_analysis" ? analysisCaps.get(fix.value as AnalyticsAnalysisKind) : undefined;
+    // Switching analysis goes through the same carry-over as picking it in the gallery.
+    update((prev) => (target ? fitToAnalysis(prev, target, caps) : applyFix(prev, fix)));
   }
 
   function applyDatePreset(preset: string) {
@@ -512,31 +514,15 @@ export function AnalyticsBuilderShell({
     writeSpecToUrl(null);
     setResult(null);
     setResultSpec(null);
-    setAiReading(null);
     setError(null);
     setErrorSuggestions([]);
-    setComposerTab("metrics");
+    setOpenSlot(null);
     setShowFilters(false);
     setPreviewTab("chart");
+    setPivot(false);
     setActiveAnalysisId(null);
     setSaveTitle("");
-    setAiPrompt("");
     showFlash("Builder cleared");
-  }
-
-  async function handleAssist() {
-    if (!aiPrompt.trim()) return;
-    setError(null);
-    try {
-      const prompt = aiPrompt.trim();
-      const response = await assist.mutateAsync(prompt);
-      const next = normalizeSpec({ ...response.spec, viz: "auto" }, EMPTY_SPEC);
-      commit(next);
-      setAiReading({ prompt, explanation: response.explanation, spec: next });
-      if (next.metrics.length) await executeSpec(next);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not interpret the prompt.");
-    }
   }
 
   function toggleMetric(id: string) {
@@ -549,15 +535,6 @@ export function AnalyticsBuilderShell({
       if (exists) return { ...prev, metrics: prev.metrics.filter((m) => m !== id) };
       if (SINGLE_METRIC_ANALYSES.has(prev.analysis)) return { ...prev, metrics: [id] };
       return { ...prev, metrics: [...prev.metrics, id].slice(0, MAX_METRICS) };
-    });
-  }
-
-  function toggleDimension(id: string) {
-    update((prev) => {
-      if (prev.dimensions.includes(id)) {
-        return { ...prev, dimensions: prev.dimensions.filter((d) => d !== id) };
-      }
-      return applyFix(prev, { label: "", action: "add_dimension", value: id });
     });
   }
 
@@ -647,18 +624,98 @@ export function AnalyticsBuilderShell({
     return order.filter((g) => groups.has(g)).map((g) => ({ group: g, items: groups.get(g) ?? [] }));
   }, [caps]);
 
-  const groupedAnalyses = React.useMemo(() => {
-    const groups = new Map<string, NonNullable<typeof caps>["analyses"]>();
-    for (const item of caps?.analyses ?? []) {
-      const list = groups.get(item.group) ?? [];
-      list.push(item);
-      groups.set(item.group, list);
-    }
-    return ANALYSIS_GROUP_ORDER.filter((g) => groups.has(g)).map((g) => ({ group: g, items: groups.get(g) ?? [] }));
+  const groupedMetrics = React.useMemo(() => {
+    const all = caps?.metrics ?? [];
+    return [
+      { group: "Totals", hint: "Can be added up: share, running total, Pareto", items: all.filter((m) => m.additive) },
+      { group: "Rates & averages", hint: "Ratios and averages", items: all.filter((m) => !m.additive) },
+    ].filter((g) => g.items.length);
   }, [caps]);
 
   const currentAnalysis = analysisCaps.get(spec.analysis);
   const runDisabled = run.isPending || spec.metrics.length === 0 || (settled && blocked);
+
+  /** One-click ways out when "Compare with" can't apply to the selection. */
+  const compareFixes: Array<{ label: string; apply: () => void }> = [];
+  if (compareBlocker) {
+    if (!COMPARABLE_ANALYSES.has(spec.analysis) && spec.analysis !== "growth_contribution") {
+      const standard = analysisCaps.get("basic");
+      if (standard) compareFixes.push({ label: "Use Standard", apply: () => update((prev) => fitToAnalysis(prev, standard, caps)) });
+    }
+    const timeIds = new Set([...TIME_DIMENSIONS, ...(caps?.dimensions ?? []).filter((d) => d.time).map((d) => d.id)]);
+    for (const id of spec.dimensions.filter((d) => timeIds.has(d))) {
+      compareFixes.push({
+        label: `Remove ${dimensionLabels[id] ?? prettyLabel(id)}`,
+        apply: () => update((prev) => ({ ...prev, dimensions: prev.dimensions.filter((d) => d !== id) })),
+      });
+    }
+    if (!spec.datePreset || spec.datePreset === "custom") {
+      compareFixes.push({ label: "Last 3 months", apply: () => applyDatePreset("last_3_months") });
+      compareFixes.push({ label: "Year to date", apply: () => applyDatePreset("ytd") });
+    }
+  }
+
+  // The recipe: which fields this analysis needs, and which of the chosen ones fill them.
+  const recipe = recipeFor(currentAnalysis, spec, caps);
+  const picks = assignSlots(recipe, spec.dimensions, caps);
+  const compareDomain =
+    recipe.needsValues ? (caps?.dimensions.find((d) => d.id === picks.breakdown?.[0])?.filterDomain ?? null) : null;
+  const compareValues = compareDomain
+    ? (spec.filters.find((f) => f.domain === compareDomain && !isExcluded(f.operator))?.values ?? [])
+    : [];
+  const missing = caps ? nextMissing(recipe, spec, picks, compareValues.length) : null;
+  const filterCount = spec.filters.length + (spec.valueFilter ? 1 : 0);
+
+  function selectAnalysis(analysis: AnalysisCap) {
+    setOpenSlot(null);
+    update((prev) => fitToAnalysis(prev, analysis, caps));
+  }
+
+  /** Put ids in one slot; a field can sit in only one slot at a time. */
+  function setSlot(slotId: string, ids: string[]) {
+    update((prev) => {
+      const current = recipeFor(analysisCaps.get(prev.analysis), prev, caps);
+      const assigned = assignSlots(current, prev.dimensions, caps);
+      const next = Object.fromEntries(
+        Object.entries(assigned).map(([id, list]) => [id, id === slotId ? ids : list.filter((d) => !ids.includes(d))]),
+      );
+      return { ...prev, dimensions: dimensionsFromSlots(current, next) };
+    });
+  }
+
+  function toggleSlot(slot: DimensionSlot, id: string) {
+    const current = picks[slot.id] ?? [];
+    if (current.includes(id)) {
+      setSlot(slot.id, current.filter((d) => d !== id));
+    } else if (slot.max === 1) {
+      setSlot(slot.id, [id]);
+      setOpenSlot(null);
+    } else if (current.length >= slot.max) {
+      showFlash(`${slot.label} takes up to ${slot.max} fields here. Remove one first.`);
+    } else {
+      setSlot(slot.id, [...current, id]);
+    }
+  }
+
+  function slotGroups(slot: DimensionSlot) {
+    const timeIds = timeDimensionIds(caps);
+    return groupedDimensions
+      .map(({ group, items }) => ({
+        group,
+        items: items
+          .filter((item) => (slot.kind === "time" ? timeIds.has(item.id) : slot.kind === "category" ? !timeIds.has(item.id) : true))
+          .map((item) => {
+            const option = dimensionOptions.get(item.id);
+            const misfit = option && !option.available && option.reason?.includes("isn't recorded") ? option.reason : null;
+            return { id: item.id, label: item.label, reason: misfit && !spec.dimensions.includes(item.id) ? misfit : null };
+          }),
+      }))
+      .filter((g) => g.items.length);
+  }
+
+  const slotText = (ids: string[] | undefined) => (ids ?? []).map((id) => dimensionLabels[id] ?? prettyLabel(id)).join(", ");
+  const settingLabel =
+    spec.analysis === "moving_average" ? "Window" : spec.analysis === "ranking" ? "Method" : LIMITED_ANALYSES.has(spec.analysis) && spec.dimensions.length ? "Show" : null;
 
   return (
     // Ctrl/⌘ + Enter runs from anywhere in the builder.
@@ -699,320 +756,261 @@ export function AnalyticsBuilderShell({
         </Link>
       </div>
 
-      <section className="relative overflow-hidden rounded-[var(--radius-card)] border border-ai/25 bg-surface-raised p-4 shadow-[var(--shadow-card)] sm:p-5">
-        <div aria-hidden="true" className="pointer-events-none absolute -right-20 -top-24 size-64 rounded-full bg-ai/10 blur-3xl" />
-        <div className="relative flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight">
-            <span className="flex size-6 items-center justify-center rounded-lg bg-ai/15 text-ai">
-              <Sparkles className="size-3.5" />
-            </span>
-            Describe the analysis
-          </h2>
-          <p className="text-[11px] text-muted-foreground">The AI fills in the builder; you review before running.</p>
-        </div>
-        <div className="relative mt-3 flex flex-col gap-2 sm:flex-row">
-          <div className="relative flex-1">
-            <Wand2 className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ai" />
-            <Input
-              value={aiPrompt}
-              onChange={(event) => setAiPrompt(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") void handleAssist();
-              }}
-              placeholder="Try “Top 3 models within each brand” or “Revenue trend last 12 months”"
-              className="h-11 border-border/80 bg-background pl-10 pr-14 text-sm shadow-inner"
-              aria-label="AI assisted builder prompt"
-            />
-            <kbd className="pointer-events-none absolute right-3 top-1/2 hidden -translate-y-1/2 rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:block">
-              Enter
-            </kbd>
-          </div>
-          <Button
-            type="button"
-            variant="ai"
-            className="h-11 px-5"
-            disabled={assist.isPending || !aiPrompt.trim()}
-            onClick={() => void handleAssist()}
-          >
-            {assist.isPending ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
-            Populate builder
-          </Button>
-        </div>
-        {aiReading ? (
-          <div className="relative mt-3 rounded-xl border border-ai/25 bg-ai/5 px-3 py-2.5 text-xs" aria-live="polite">
-            <div className="flex items-start justify-between gap-3">
-              <p className="font-semibold text-foreground">
-                How I read “{aiReading.prompt}”
-                {aiEdited ? (
-                  <span className="ml-2 font-normal text-muted-foreground">· you have changed the builder since</span>
-                ) : null}
-              </p>
-              <button
-                type="button"
-                className="shrink-0 text-muted-foreground hover:text-foreground"
-                aria-label="Dismiss the AI reading"
-                onClick={() => setAiReading(null)}
-              >
-                ×
-              </button>
-            </div>
-            <p className="mt-1 leading-relaxed text-muted-foreground">{aiReading.explanation}</p>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {aiReading.spec.metrics.map((id) => (
-                <SummaryChip key={`m-${id}`} label="Metric" value={metricLabels[id] ?? prettyLabel(id)} />
-              ))}
-              {aiReading.spec.dimensions.map((id) => (
-                <SummaryChip key={`d-${id}`} label="By" value={dimensionLabels[id] ?? prettyLabel(id)} />
-              ))}
-              <SummaryChip
-                label="Analysis"
-                value={analysisCaps.get(aiReading.spec.analysis)?.label ?? prettyLabel(aiReading.spec.analysis)}
-              />
-              <SummaryChip label="Date" value={formatDateRangeLabel(aiReading.spec, dateLabels) || "All dates"} />
-              {aiReading.spec.filters.map((f) => (
-                <SummaryChip key={`f-${f.domain}`} label={filterLabel(f.domain)} value={f.values.join(", ")} />
-              ))}
-            </div>
-          </div>
-        ) : null}
-      </section>
-
-      <div className="relative grid gap-4 lg:grid-cols-[19rem_minmax(0,1fr)]">
-        <aside className="space-y-2 lg:sticky lg:top-3 lg:self-start">
-          <p className="px-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Build your analysis</p>
-          <div className="flex flex-col gap-1.5" role="tablist" aria-label="Builder sections">
-            {COMPOSER_TABS.map((tab, index) => {
-              const Icon = tab.icon;
-              const active = composerTab === tab.id;
-              const count = tab.id === "metrics" ? spec.metrics.length : tab.id === "dimensions" ? spec.dimensions.length : 0;
-              const done = tab.id === "advanced" ? spec.analysis !== "basic" : count > 0;
-              const summary =
-                tab.id === "metrics"
-                  ? spec.metrics.map((id) => metricLabels[id] ?? prettyLabel(id)).join(", ")
-                  : tab.id === "dimensions"
-                    ? spec.dimensions.map((id) => dimensionLabels[id] ?? prettyLabel(id)).join(", ")
-                    : currentAnalysis?.label;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={cn(
-                    "group relative flex items-center gap-3 overflow-hidden rounded-[var(--radius-card)] border px-3 py-2.5 text-left transition-all duration-200",
-                    active
-                      ? "border-primary/45 bg-surface-raised text-foreground shadow-[var(--shadow-raised)]"
-                      : "border-border/60 bg-surface-raised/70 text-muted-foreground shadow-[var(--shadow-card)] hover:border-border hover:bg-surface-raised",
-                  )}
-                  onClick={() => setComposerTab(tab.id)}
-                >
-                  {active ? <span aria-hidden="true" className="absolute inset-y-2 left-0 w-1 rounded-r-full bg-primary" /> : null}
-                  <span
-                    className={cn(
-                      "relative flex size-9 shrink-0 items-center justify-center rounded-xl",
-                      active ? "bg-primary text-primary-foreground" : done ? "bg-primary/10 text-primary" : "bg-muted/60",
-                    )}
-                  >
-                    <Icon className="size-4" />
-                    <span className="absolute -right-1 -top-1 flex size-4 items-center justify-center rounded-full border border-surface-raised bg-foreground text-[9px] font-bold text-background">
-                      {index + 1}
-                    </span>
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-foreground">{tab.label}</span>
-                      {count ? (
-                        <span className="rounded-full bg-primary/10 px-1.5 text-[10px] font-semibold tabular-nums text-primary">{count}</span>
-                      ) : null}
-                    </span>
-                    <span className="block truncate text-[11px]">{summary || tab.hint}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <ModulePanel className="!p-3">
-            {!caps ? (
-              <div className="flex flex-col gap-2 py-6 text-xs text-muted-foreground">
-                {capsQuery.isError ? (
-                  <>
-                    <p className="font-medium text-foreground">Could not load the builder options.</p>
-                    <p>{capabilitiesErrorText(capsQuery.error)}</p>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="w-fit"
-                      disabled={capsQuery.isFetching}
-                      onClick={() => void capsQuery.refetch()}
-                    >
-                      {capsQuery.isFetching ? <Loader2 className="size-3.5 animate-spin" /> : null}
-                      Retry
-                    </Button>
-                  </>
-                ) : (
-                  <p className="flex items-center gap-2">
-                    <Loader2 className="size-3.5 animate-spin" /> Loading options…
-                  </p>
-                )}
-              </div>
-            ) : composerTab === "metrics" ? (
-              <>
-                <SelectedPills ids={spec.metrics} labels={metricLabels} onRemove={toggleMetric} />
-                {singleMetric ? (
-                  <p className="mb-2 text-[10px] text-muted-foreground">
-                    {currentAnalysis?.label ?? "This analysis"} uses one metric; picking another replaces it.
-                  </p>
-                ) : spec.metrics.length >= MAX_METRICS ? (
-                  <p className="mb-2 text-[10px] text-muted-foreground">
-                    {MAX_METRICS} of {MAX_METRICS} metrics chosen. Remove one to add another.
-                  </p>
-                ) : null}
-                <SearchableChips
-                  items={caps.metrics.map((m) => {
-                    const option = metricOptions.get(m.id);
-                    const reason = !m.supported ? m.reason : option && !option.available ? option.reason : null;
-                    return {
-                      id: m.id,
-                      label: m.label,
-                      keywords: [m.description ?? "", ...(glossaryByMeasure.get(m.id) ?? [])],
-                      disabled: Boolean(reason) && !spec.metrics.includes(m.id),
-                      title: reason ?? m.description ?? undefined,
-                    };
-                  })}
-                  selected={spec.metrics}
-                  onToggle={toggleMetric}
-                />
-              </>
-            ) : composerTab === "dimensions" ? (
-              <>
-                <SelectedPills ids={spec.dimensions} labels={dimensionLabels} onRemove={toggleDimension} />
-                <GroupedChips
-                  groups={groupedDimensions}
-                  selected={spec.dimensions}
-                  onToggle={toggleDimension}
-                  reasonFor={(id) => {
-                    const option = dimensionOptions.get(id);
-                    return option && !option.available ? (option.reason ?? "Not available") : null;
-                  }}
-                />
-              </>
-            ) : (
-              <AdvancedPanel
-                spec={spec}
-                groups={groupedAnalyses}
-                options={analysisOptions}
-                onSelect={(id) =>
-                  update((prev) => ({
-                    ...prev,
-                    analysis: id,
-                    metrics: SINGLE_METRIC_ANALYSES.has(id) ? prev.metrics.slice(0, 1) : prev.metrics,
-                  }))
-                }
-                onChange={(patch) => update((prev) => ({ ...prev, ...patch }))}
-              />
-            )}
-          </ModulePanel>
-        </aside>
-
-        <div className="min-w-0 space-y-4">
-          <ModulePanel className="!p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="flex min-w-[220px] flex-1 items-center gap-2 text-[11px] text-muted-foreground">
-                <Calendar className="size-3.5 shrink-0" />
-                <span className="sr-only">Date range</span>
-                <select
-                  className="h-10 w-full rounded-[var(--radius-control)] border border-border bg-background px-2 text-sm text-foreground"
-                  value={spec.datePreset ?? ""}
-                  onChange={(event) => applyDatePreset(event.target.value)}
-                  aria-label="Date range"
-                >
-                  <option value="">All dates</option>
-                  {datePresets.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex items-center gap-2 text-[11px] text-muted-foreground" title={compareBlocker ?? "Adds the earlier period's value and the change to every row"}>
-                <GitCompareArrows className="size-3.5 shrink-0" />
-                <span className="sr-only">Compare with</span>
-                <select
-                  className="h-10 rounded-[var(--radius-control)] border border-border bg-background px-2 text-sm text-foreground disabled:opacity-50"
-                  value={compareBlocker ? "" : (spec.compareTo ?? "")}
-                  disabled={Boolean(compareBlocker)}
-                  onChange={(event) => update((prev) => ({ ...prev, compareTo: (event.target.value || null) as AnalyticsCompareTo | null }))}
-                  aria-label="Compare with"
-                >
-                  <option value="">No comparison</option>
-                  {COMPARE_OPTIONS.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <Button type="button" variant="secondary" className="h-10" onClick={() => setShowFilters((open) => !open)}>
-                <Filter className="size-3.5" />
-                {showFilters
-                  ? "Hide Filters"
-                  : spec.filters.length + (spec.valueFilter ? 1 : 0)
-                    ? `Filters (${spec.filters.length + (spec.valueFilter ? 1 : 0)})`
-                    : "Show Filters"}
+      <section
+        aria-label="Analysis builder"
+        className="overflow-hidden rounded-[var(--radius-card)] border border-border/70 bg-surface-raised shadow-[var(--shadow-card)]"
+      >
+        <div className="border-b border-border/60 px-4 pb-4 pt-3.5 sm:px-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <StepTitle n={1} title="What do you want to find out?" detail={currentAnalysis ? `Selected: ${currentAnalysis.label}` : undefined} />
+            <div className="flex items-center gap-0.5" role="group" aria-label="Edit history">
+              <Button type="button" variant="ghost" size="sm" className="h-8 px-2" disabled={!history.past.length} onClick={undo} title="Undo the last change" aria-label="Undo">
+                <Undo2 className="size-4" />
               </Button>
-              <div className="flex items-center" role="group" aria-label="Edit history">
-                <Button type="button" variant="ghost" className="h-10 px-2.5" disabled={!history.past.length} onClick={undo} title="Undo the last change" aria-label="Undo">
-                  <Undo2 className="size-4" />
-                </Button>
-                <Button type="button" variant="ghost" className="h-10 px-2.5" disabled={!history.future.length} onClick={redo} title="Redo" aria-label="Redo">
-                  <Redo2 className="size-4" />
-                </Button>
-              </div>
-              <Button type="button" variant="ghost" className="h-10" onClick={handleResetBuilder}>
+              <Button type="button" variant="ghost" size="sm" className="h-8 px-2" disabled={!history.future.length} onClick={redo} title="Redo" aria-label="Redo">
+                <Redo2 className="size-4" />
+              </Button>
+              <Button type="button" variant="ghost" size="sm" className="h-8" onClick={handleResetBuilder}>
                 <RotateCcw className="size-3.5" />
                 Clear
               </Button>
             </div>
-            {spec.compareTo && compareBlocker ? (
-              <p className="mt-2 text-[11px] text-muted-foreground">Comparison is off for this selection: {compareBlocker}</p>
-            ) : null}
-            {spec.datePreset && spec.datePreset !== "custom" && caps?.dataAsOf ? (
-              <p className="mt-2 text-[11px] text-muted-foreground">
-                Relative ranges count back from the latest loaded data ({caps.dataAsOf}), not today.
-              </p>
-            ) : null}
+          </div>
+          {caps ? (
+            <AnalysisGallery analyses={caps.analyses} value={spec.analysis} onSelect={selectAnalysis} />
+          ) : (
+            <div className="flex flex-col gap-2 py-3 text-xs text-muted-foreground">
+              {capsQuery.isError ? (
+                <>
+                  <p className="font-medium text-foreground">Could not load the builder options.</p>
+                  <p>{capabilitiesErrorText(capsQuery.error)}</p>
+                  <Button size="sm" variant="secondary" className="w-fit" disabled={capsQuery.isFetching} onClick={() => void capsQuery.refetch()}>
+                    {capsQuery.isFetching ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                    Retry
+                  </Button>
+                </>
+              ) : (
+                <p className="flex items-center gap-2">
+                  <Loader2 className="size-3.5 animate-spin" /> Loading options…
+                </p>
+              )}
+            </div>
+          )}
+        </div>
 
-            {spec.datePreset === "custom" ? (
-              <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                <label className="text-[11px] text-muted-foreground">
-                  Start date
-                  <Input
-                    type="date"
-                    className="mt-1 h-10"
-                    max={caps?.dataAsOf ?? undefined}
-                    value={spec.dateFrom ?? ""}
-                    onChange={(event) => update((prev) => ({ ...prev, dateFrom: event.target.value || null }))}
-                  />
-                </label>
-                <label className="text-[11px] text-muted-foreground">
-                  End date
-                  <Input
-                    type="date"
-                    className="mt-1 h-10"
-                    min={spec.dateFrom ?? undefined}
-                    value={spec.dateTo ?? ""}
-                    onChange={(event) => update((prev) => ({ ...prev, dateTo: event.target.value || null }))}
-                  />
-                </label>
+        {caps ? (
+          <div className="bg-muted/15 px-4 pb-4 pt-3.5 sm:px-5">
+            <StepTitle
+              n={2}
+              title={`Set up ${currentAnalysis?.label ?? "the analysis"}`}
+              detail={missing ? "Fill the highlighted field next" : "Everything it needs is set"}
+            />
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <RecipeSlot
+                label={recipe.metricMax > 1 ? "Measure" : "Metric"}
+                icon={Gauge}
+                required
+                next={missing === "metric"}
+                value={spec.metrics.map((id) => metricLabels[id] ?? prettyLabel(id)).join(", ")}
+                placeholder={recipe.additiveOnly ? "Pick a total…" : "Pick a metric…"}
+                open={openSlot === "metric"}
+                onOpenChange={(open) => setOpenSlot(open ? "metric" : null)}
+              >
+                <FieldPicker
+                  kind="metric"
+                  hideSelected
+                  placeholder="Search metrics or business terms…"
+                  selected={spec.metrics}
+                  labels={metricLabels}
+                  onToggle={(id) => {
+                    toggleMetric(id);
+                    if (recipe.metricMax === 1) setOpenSlot(null);
+                  }}
+                  note={
+                    recipe.metricMax === 1
+                      ? `${currentAnalysis?.label ?? "This analysis"} uses one metric.${recipe.additiveOnly ? " Totals only: it adds values up." : ""}`
+                      : `Tick up to ${MAX_METRICS}; the first one drives ranking and charts.`
+                  }
+                  groups={groupedMetrics.map(({ group, hint, items }) => ({
+                    group,
+                    hint,
+                    items: items.map((m) => {
+                      const option = metricOptions.get(m.id);
+                      const reason = !m.supported ? m.reason : option && !option.available ? option.reason : null;
+                      return {
+                        id: m.id,
+                        label: m.label,
+                        detail: m.description ?? undefined,
+                        keywords: [m.description ?? "", ...(glossaryByMeasure.get(m.id) ?? [])],
+                        reason: reason && !spec.metrics.includes(m.id) ? reason : null,
+                      };
+                    }),
+                  }))}
+                />
+              </RecipeSlot>
+
+              {recipe.slots.map((slot) => (
+                <React.Fragment key={slot.id}>
+                  <RecipeJoin />
+                  <RecipeSlot
+                    label={slot.label}
+                    icon={slot.kind === "time" ? Calendar : Layers}
+                    required={slot.required}
+                    next={missing === slot.id}
+                    value={slotText(picks[slot.id])}
+                    placeholder={slot.hint.replace(/^Optional: /, "")}
+                    open={openSlot === slot.id}
+                    onOpenChange={(open) => setOpenSlot(open ? slot.id : null)}
+                    width={slot.kind === "time" ? "w-[16rem]" : "w-[24rem]"}
+                  >
+                    <FieldPicker
+                      kind="dimension"
+                      hideSelected
+                      compact
+                      placeholder={slot.kind === "time" ? "Search time grains…" : "Search fields…"}
+                      selected={picks[slot.id] ?? []}
+                      labels={dimensionLabels}
+                      onToggle={(id) => toggleSlot(slot, id)}
+                      note={`${slot.hint}${slot.max > 1 ? ` · up to ${slot.max}` : ""}`}
+                      groups={slotGroups(slot)}
+                    />
+                  </RecipeSlot>
+                </React.Fragment>
+              ))}
+
+              {recipe.needsValues ? (
+                <>
+                  <RecipeJoin />
+                  <RecipeSlot
+                    label="Values"
+                    icon={Filter}
+                    required
+                    next={missing === "values"}
+                    value={compareValues.join(" vs ")}
+                    placeholder={compareDomain ? "Pick 2 or more…" : "Choose a field first"}
+                    open={openSlot === "values"}
+                    onOpenChange={(open) => setOpenSlot(open && compareDomain ? "values" : null)}
+                  >
+                    {compareDomain ? (
+                      <ValuesPicker
+                        domain={compareDomain}
+                        label={filterLabel(compareDomain)}
+                        selected={compareValues}
+                        onChange={(values) => upsertFilter(compareDomain, values, "=")}
+                      />
+                    ) : null}
+                  </RecipeSlot>
+                </>
+              ) : null}
+
+              {settingLabel ? (
+                <RecipeSlot
+                  label={settingLabel}
+                  icon={SlidersHorizontal}
+                  required
+                  value={
+                    spec.analysis === "moving_average"
+                      ? `${spec.window ?? 3} periods`
+                      : spec.analysis === "ranking"
+                        ? (RANK_METHODS.find((m) => m.id === (spec.rankMethod ?? "rank"))?.label ?? "Rank")
+                        : `Top ${spec.limit}`
+                  }
+                  placeholder=""
+                  open={openSlot === "setting"}
+                  onOpenChange={(open) => setOpenSlot(open ? "setting" : null)}
+                  width="w-[18rem]"
+                >
+                  <AnalysisSettings spec={spec} onChange={(patch) => update((prev) => ({ ...prev, ...patch }))} />
+                </RecipeSlot>
+              ) : null}
+
+              <span aria-hidden="true" className="mx-1 hidden h-8 w-px bg-border/70 md:block" />
+
+              <RecipeSlot
+                label="Date"
+                icon={Calendar}
+                value={dateLabel || "All dates"}
+                placeholder="All dates"
+                open={openSlot === "date"}
+                onOpenChange={(open) => setOpenSlot(open ? "date" : null)}
+                width="w-[20rem]"
+              >
+                <DatePicker
+                  presets={datePresets}
+                  spec={spec}
+                  dataAsOf={caps.dataAsOf ?? null}
+                  onPreset={(preset) => {
+                    applyDatePreset(preset);
+                    if (preset !== "custom") setOpenSlot(null);
+                  }}
+                  onDates={(patch) => update((prev) => ({ ...prev, ...patch }))}
+                />
+              </RecipeSlot>
+              <RecipeSlot
+                label="Compare with"
+                icon={GitCompareArrows}
+                value={!compareBlocker && spec.compareTo ? (spec.compareTo === "previous_year" ? "Same period last year" : "Period before") : "Off"}
+                placeholder="Off"
+                open={openSlot === "compare"}
+                onOpenChange={(open) => setOpenSlot(open ? "compare" : null)}
+                width="w-[20rem]"
+              >
+                <ComparePicker
+                  value={compareBlocker ? null : (spec.compareTo ?? null)}
+                  blocker={compareBlocker}
+                  fixes={compareFixes}
+                  onChange={(compareTo) => update((prev) => ({ ...prev, compareTo }))}
+                />
+              </RecipeSlot>
+              <button
+                type="button"
+                aria-expanded={showFilters}
+                className={cn(
+                  "flex h-12 flex-col items-start justify-center rounded-xl border px-3 text-left transition-colors",
+                  showFilters || filterCount ? "border-primary/40 bg-primary/[0.05]" : "border-dashed border-border bg-background/60 hover:bg-background",
+                )}
+                onClick={() => setShowFilters((open) => !open)}
+              >
+                <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
+                  <Filter className="size-3" />
+                  Filters
+                </span>
+                <span className="text-[13px] font-medium">{filterCount ? `${filterCount} active` : "None"}</span>
+              </button>
+
+              <div className="ml-auto flex items-center gap-2 pl-2">
+                <Button
+                  type="button"
+                  className={cn("h-12 px-6 text-sm shadow-[var(--shadow-raised)]", !missing && !runDisabled && !result && "animate-[pulse_2s_ease-in-out_2]")}
+                  disabled={runDisabled}
+                  title={blocked ? errors[0]?.message : "Run (Ctrl/⌘ + Enter)"}
+                  onClick={() => void handleRun()}
+                >
+                  {run.isPending ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
+                  {stale ? "Run again" : "Run"}
+                </Button>
+              </div>
+            </div>
+
+            <p className="mt-3 flex flex-wrap items-baseline gap-x-2 text-[12px] text-muted-foreground">
+              <span className="font-semibold uppercase tracking-[0.12em] text-[10px]">You&apos;re asking for</span>
+              <span className="font-medium text-foreground">{sentence}</span>
+              {spec.datePreset && spec.datePreset !== "custom" && caps.dataAsOf ? (
+                <span className="text-[11px]">· counted back from the latest data ({caps.dataAsOf})</span>
+              ) : null}
+            </p>
+
+            {errors.length || warnings.length ? (
+              <div className="mt-3">
+                <IssuesPanel errors={errors} warnings={warnings} onFix={handleFix} />
               </div>
             ) : null}
 
             {showFilters ? (
-              <div className="mt-3 border-t border-border/50 pt-3">
+              <div className="mt-3 rounded-xl border border-border/60 bg-background p-3">
                 <FilterBuilder
                   key={focusDomain ?? "filters"}
-                  domains={(caps?.filterDomains ?? []).filter(
+                  domains={(caps.filterDomains ?? []).filter(
                     (domain) =>
                       !regionAccess.hideRegionFilter ||
                       !["region", "city", "state"].includes(domain.id.toLowerCase()),
@@ -1025,61 +1023,19 @@ export function AnalyticsBuilderShell({
                   // Reset the draft when the applied threshold changes (undo, load, clear).
                   key={JSON.stringify(spec.valueFilter ?? null)}
                   metricLabel={spec.metrics[0] ? (metricLabels[spec.metrics[0]] ?? prettyLabel(spec.metrics[0])) : null}
-                  metricFormat={caps?.metrics.find((m) => m.id === spec.metrics[0])?.format}
+                  metricFormat={caps.metrics.find((m) => m.id === spec.metrics[0])?.format}
                   hasBreakdown={spec.dimensions.length > 0}
                   value={spec.valueFilter ?? null}
                   onChange={(valueFilter) => update((prev) => ({ ...prev, valueFilter }))}
                 />
               </div>
             ) : null}
-          </ModulePanel>
+          </div>
+        ) : null}
+      </section>
 
-          {errors.length || warnings.length ? (
-            <IssuesPanel errors={errors} warnings={warnings} onFix={handleFix} />
-          ) : null}
-
-          <section
-            aria-label="Query summary"
-            className="relative flex flex-col gap-3 overflow-hidden rounded-[var(--radius-card)] border border-border/70 bg-surface-raised p-4 shadow-[var(--shadow-card)] md:flex-row md:items-center md:justify-between"
-          >
-            <div aria-hidden="true" className="absolute inset-y-0 left-0 w-1 bg-gradient-to-b from-primary to-info" />
-            <div className="min-w-0 flex-1 pl-1">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">You&apos;re asking for</p>
-              <p className="mt-1 text-[15px] font-semibold leading-snug tracking-tight">{sentence}</p>
-              <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-                <SummaryChip label="Analysis" value={currentAnalysis?.label ?? prettyLabel(spec.analysis)} />
-                <SummaryChip label="Date" value={dateLabel || "All dates"} />
-                <SummaryChip
-                  label="Filters"
-                  value={
-                    [
-                      ...spec.filters.map(
-                        (item) => `${filterLabel(item.domain)}${isExcluded(item.operator) ? " is not" : ":"} ${item.values.join(", ")}`,
-                      ),
-                      ...(spec.valueFilter && spec.metrics[0]
-                        ? [`${metricLabels[spec.metrics[0]] ?? prettyLabel(spec.metrics[0])} ${spec.valueFilter.operator} ${spec.valueFilter.value.toLocaleString("en-IN")}`]
-                        : []),
-                    ].join(" · ") || "None"
-                  }
-                />
-              </div>
-            </div>
-            <div className="flex shrink-0 flex-col items-stretch gap-1">
-              <Button
-                type="button"
-                className="h-12 px-6 text-sm shadow-[var(--shadow-raised)]"
-                disabled={runDisabled}
-                title={blocked ? errors[0]?.message : "Run (Ctrl/⌘ + Enter)"}
-                onClick={() => void handleRun()}
-              >
-                {run.isPending ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-                {stale ? "Run again" : "Run analysis"}
-              </Button>
-              <span className="text-center text-[10px] text-muted-foreground">
-                {settled && blocked ? "Fix the highlighted issue to run" : "Ctrl/⌘ + Enter"}
-              </span>
-            </div>
-          </section>
+      <div className="relative">
+        <div className="min-w-0 space-y-4">
 
           {report?.suggestions.length && spec.metrics.length ? (
             <SuggestionStrip suggestions={report.suggestions} onPick={(s) => void applySuggestion(s)} />
@@ -1209,19 +1165,24 @@ export function AnalyticsBuilderShell({
                       const Icon = item.icon;
                       const active =
                         previewTab !== "narration" &&
-                        (spec.viz === item.id || (spec.viz === "auto" && effectiveViz === item.id));
+                        (item.id === "pivot"
+                          ? pivot
+                          : !pivot && (spec.viz === item.id || (spec.viz === "auto" && effectiveViz === item.id)));
                       return (
                         <button
                           key={item.id}
                           type="button"
                           aria-pressed={active}
+                          title={item.id === "pivot" ? "Rows × columns from two dimensions" : undefined}
                           className={cn(
                             "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors",
                             active ? "bg-background text-foreground shadow-sm ring-1 ring-border/60" : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
                           )}
                           onClick={() => {
-                            setSpec((prev) => ({ ...prev, viz: item.id }));
-                            setPreviewTab(item.id === "table" ? "table" : "chart");
+                            const viz = item.id === "pivot" ? "table" : item.id;
+                            setSpec((prev) => ({ ...prev, viz }));
+                            setPivot(item.id === "pivot");
+                            setPreviewTab(viz === "table" ? "table" : "chart");
                           }}
                         >
                           <Icon className="size-3.5" />
@@ -1261,6 +1222,11 @@ export function AnalyticsBuilderShell({
                           : undefined
                     }
                     totalColumns={totalColumns}
+                    pivot={pivot}
+                    onPivotChange={setPivot}
+                    onNeedSecondDimension={
+                      recipe.slots.some((s) => s.id === "breakdown" && s.max > 1) ? () => setOpenSlot("breakdown") : undefined
+                    }
                   />
                 ) : null}
               </div>
@@ -1366,7 +1332,7 @@ function IssuesPanel({
           <div
             key={`${issue.code}-${issue.message}`}
             className={cn(
-              "rounded-2xl border px-3 py-2.5 text-sm",
+              "rounded-xl border px-3 py-2 text-xs leading-snug",
               isError ? "border-orange/40 bg-orange/10" : "border-border/60 bg-muted/30",
             )}
           >
@@ -1432,71 +1398,203 @@ function SuggestionStrip({
   );
 }
 
-function AdvancedPanel({
-  spec,
-  groups,
-  options,
-  onSelect,
+function StepTitle({ n, title, detail }: { n: number; title: string; detail?: string }) {
+  return (
+    <div className="flex min-w-0 items-center gap-2.5">
+      <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-foreground text-[11px] font-bold text-background">{n}</span>
+      <div className="min-w-0">
+        <p className="truncate text-sm font-semibold tracking-tight">{title}</p>
+        {detail ? <p className="truncate text-[11px] text-muted-foreground">{detail}</p> : null}
+      </div>
+    </div>
+  );
+}
+
+/** Compare values: the values of the compared field, picked from the value dictionary. */
+function ValuesPicker({
+  domain,
+  label,
+  selected,
   onChange,
 }: {
-  spec: AnalyticsSpec;
-  groups: Array<{ group: string; items: AnalyticsCapabilities["analyses"] }>;
-  options: Map<string, AnalyticsOption>;
-  onSelect: (id: AnalyticsAnalysisKind) => void;
-  onChange: (patch: Partial<AnalyticsSpec>) => void;
+  domain: string;
+  label: string;
+  selected: string[];
+  onChange: (values: string[]) => void;
 }) {
-  const current = groups.flatMap((g) => g.items).find((item) => item.id === spec.analysis);
+  const [q, setQ] = React.useState("");
+  const values = useFilterValues(domain, { q: q || undefined });
+  const options = values.data?.values ?? [];
   return (
-    <div className="space-y-3">
-      <div className="max-h-[22rem] space-y-2.5 overflow-y-auto pr-1">
-        {groups.map(({ group, items }) => (
-          <div key={group}>
-            <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{group}</p>
-            <div className="flex flex-wrap gap-1.5">
-              {items.map((item) => {
-                const option = options.get(item.id);
-                const unavailable = option ? !option.available : false;
-                const active = spec.analysis === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-disabled={unavailable}
-                    title={unavailable ? (option?.reason ?? undefined) : item.description}
-                    className={cn(
-                      "rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
-                      active
-                        ? "border-info/40 bg-info/15 text-foreground"
-                        : "border-transparent bg-muted/40 text-muted-foreground hover:bg-muted",
-                      unavailable && !active && "border-dashed border-border/70 bg-transparent opacity-55",
-                    )}
-                    onClick={() => onSelect(item.id)}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+    <div className="space-y-2.5">
+      <p className="text-[11px] text-muted-foreground">Pick two or more {label.toLowerCase()} values to put side by side.</p>
+      <SearchBox value={q} onChange={setQ} placeholder={`Search ${label}…`} autoFocus />
+      <div className="space-y-0.5">
+        {values.isPending ? <p className="px-1 text-[11px] text-muted-foreground">Loading values…</p> : null}
+        {options.map((item) => {
+          const active = selected.includes(item.value);
+          return (
+            <button
+              key={item.value}
+              type="button"
+              role="checkbox"
+              aria-checked={active}
+              className={cn(
+                "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] hover:bg-muted/50",
+                active && "bg-primary/[0.06]",
+              )}
+              onClick={() => onChange(active ? selected.filter((v) => v !== item.value) : [...selected, item.value])}
+            >
+              <span
+                className={cn(
+                  "flex size-4 shrink-0 items-center justify-center rounded border",
+                  active ? "border-primary bg-primary text-primary-foreground" : "border-border bg-background",
+                )}
+              >
+                {active ? <Check className="size-3" strokeWidth={3} /> : null}
+              </span>
+              <span className="flex-1 truncate">{item.label ?? item.value}</span>
+              {item.frequency ? <span className="text-[10px] tabular-nums text-muted-foreground">{item.frequency.toLocaleString("en-IN")}</span> : null}
+            </button>
+          );
+        })}
+        {!values.isPending && !options.length ? <p className="px-1 text-[11px] text-muted-foreground">No matching values.</p> : null}
+      </div>
+    </div>
+  );
+}
+
+function DatePicker({
+  presets,
+  spec,
+  dataAsOf,
+  onPreset,
+  onDates,
+}: {
+  presets: Array<{ id: string; label: string }>;
+  spec: AnalyticsSpec;
+  dataAsOf: string | null;
+  onPreset: (preset: string) => void;
+  onDates: (patch: Partial<AnalyticsSpec>) => void;
+}) {
+  const current = spec.datePreset ?? "";
+  return (
+    <div className="space-y-2.5">
+      <div className="grid grid-cols-2 gap-1">
+        {[{ id: "", label: "All dates" }, ...presets].map((item) => (
+          <button
+            key={item.id || "all"}
+            type="button"
+            aria-pressed={current === item.id}
+            className={cn(
+              "rounded-lg border px-2 py-1.5 text-left text-[12px] font-medium transition-colors",
+              current === item.id ? "border-primary/50 bg-primary/[0.07] text-foreground" : "border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+            )}
+            onClick={() => onPreset(item.id)}
+          >
+            {item.label}
+          </button>
         ))}
       </div>
-      {current ? (
-        <div className="rounded-xl bg-muted/30 px-2.5 py-2 text-[11px]">
-          <p className="text-foreground">{current.description}</p>
-          <p className="mt-0.5 text-muted-foreground">Needs: {current.requirement}</p>
+      {current === "custom" ? (
+        <div className="grid grid-cols-2 gap-2 border-t border-border/60 pt-2.5">
+          <label className="text-[11px] text-muted-foreground">
+            Start
+            <Input type="date" className="mt-1 h-9" max={dataAsOf ?? undefined} value={spec.dateFrom ?? ""} onChange={(e) => onDates({ dateFrom: e.target.value || null })} />
+          </label>
+          <label className="text-[11px] text-muted-foreground">
+            End
+            <Input type="date" className="mt-1 h-9" min={spec.dateFrom ?? undefined} value={spec.dateTo ?? ""} onChange={(e) => onDates({ dateTo: e.target.value || null })} />
+          </label>
         </div>
       ) : null}
-      {spec.analysis === "moving_average" ? (
-        <OptionRow label="Window">
-          {WINDOW_OPTIONS.map((size) => (
-            <Pill key={size} active={(spec.window ?? 3) === size} onClick={() => onChange({ window: size })}>
-              {size} periods
-            </Pill>
-          ))}
-        </OptionRow>
-      ) : null}
+      {dataAsOf ? <p className="text-[10px] text-muted-foreground">Relative ranges count back from the latest loaded data ({dataAsOf}).</p> : null}
+    </div>
+  );
+}
+
+function ComparePicker({
+  value,
+  blocker,
+  fixes,
+  onChange,
+}: {
+  value: AnalyticsCompareTo | null;
+  blocker: string | null;
+  fixes: Array<{ label: string; apply: () => void }>;
+  onChange: (value: AnalyticsCompareTo | null) => void;
+}) {
+  return (
+    <div className="space-y-2.5">
+      <div role="group" aria-label="Compare with" className="space-y-1">
+        {[{ id: null, label: "Off" }, ...COMPARE_OPTIONS].map((item) => {
+          const active = value === item.id;
+          const disabled = Boolean(blocker) && item.id !== null;
+          return (
+            <button
+              key={item.id ?? "off"}
+              type="button"
+              aria-pressed={active}
+              disabled={disabled}
+              className={cn(
+                "flex w-full items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-[13px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
+                active ? "border-primary/50 bg-primary/[0.07]" : "border-transparent hover:bg-muted/50",
+              )}
+              onClick={() => onChange(item.id as AnalyticsCompareTo | null)}
+            >
+              <span className={cn("flex size-4 items-center justify-center rounded-full border", active ? "border-primary" : "border-border")}>
+                {active ? <span className="size-2 rounded-full bg-primary" /> : null}
+              </span>
+              {item.id === null ? "Off" : item.label.replace(/^vs /, "The ")}
+            </button>
+          );
+        })}
+      </div>
+      {blocker ? (
+        <div className="rounded-lg bg-muted/40 px-2.5 py-2 text-[11px]">
+          <p className="flex items-start gap-1.5 text-muted-foreground">
+            <Info className="mt-0.5 size-3 shrink-0" />
+            {blocker}
+          </p>
+          {fixes.length ? (
+            <div className="mt-1.5 flex flex-wrap gap-1 pl-[18px]">
+              {fixes.map((fix) => (
+                <button
+                  key={fix.label}
+                  type="button"
+                  className="rounded-full border border-primary/30 bg-background px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
+                  onClick={fix.apply}
+                >
+                  {fix.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <p className="text-[11px] text-muted-foreground">Adds the earlier value and the % change to every row.</p>
+      )}
+    </div>
+  );
+}
+
+/** Per-analysis settings: Top N size, moving-average window, rank method. */
+function AnalysisSettings({ spec, onChange }: { spec: AnalyticsSpec; onChange: (patch: Partial<AnalyticsSpec>) => void }) {
+  if (spec.analysis === "moving_average") {
+    return (
+      <OptionRow label="Average over the last">
+        {WINDOW_OPTIONS.map((size) => (
+          <Pill key={size} active={(spec.window ?? 3) === size} onClick={() => onChange({ window: size })}>
+            {size} periods
+          </Pill>
+        ))}
+      </OptionRow>
+    );
+  }
+  return (
+    <div className="space-y-1">
       {spec.analysis === "ranking" ? (
-        <OptionRow label="Method">
+        <OptionRow label="How ties are numbered">
           {RANK_METHODS.map((method) => (
             <Pill key={method.id} active={(spec.rankMethod ?? "rank") === method.id} title={method.hint} onClick={() => onChange({ rankMethod: method.id })}>
               {method.label}
@@ -1505,20 +1603,22 @@ function AdvancedPanel({
         </OptionRow>
       ) : null}
       {LIMITED_ANALYSES.has(spec.analysis) ? (
-        <div className="flex items-center gap-2">
-          <label className="text-[11px] text-muted-foreground" htmlFor="limit">
-            {spec.analysis === "top_n_per_group" ? "Top per group" : "Show top"}
-          </label>
+        <OptionRow label={spec.analysis === "top_n_per_group" ? "How many per group" : "How many rows"}>
+          {[5, 10, 20, 50].map((size) => (
+            <Pill key={size} active={spec.limit === size} onClick={() => onChange({ limit: size })}>
+              {size}
+            </Pill>
+          ))}
           <Input
-            id="limit"
+            aria-label="Custom number of rows"
             type="number"
             min={1}
             max={500}
             value={spec.limit}
             onChange={(event) => onChange({ limit: Math.min(500, Math.max(1, Number(event.target.value) || 10)) })}
-            className="h-8 w-20 text-xs"
+            className="h-7 w-16 text-xs"
           />
-        </div>
+        </OptionRow>
       ) : null}
     </div>
   );
@@ -1526,7 +1626,7 @@ function AdvancedPanel({
 
 function OptionRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div>
+    <div className="mt-2.5">
       <p className="mb-1 text-[11px] text-muted-foreground">{label}</p>
       <div className="flex flex-wrap gap-1.5">{children}</div>
     </div>
@@ -1556,150 +1656,6 @@ function Pill({
     >
       {children}
     </button>
-  );
-}
-
-function SummaryChip({ label, value }: { label: string; value: string }) {
-  return (
-    <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-border/60 bg-muted/30 px-2.5 py-1">
-      <span className="font-semibold text-muted-foreground">{label}:</span>
-      <span className="truncate text-foreground">{value}</span>
-    </span>
-  );
-}
-
-function SelectedPills({
-  ids,
-  labels,
-  onRemove,
-}: {
-  ids: string[];
-  labels: Record<string, string>;
-  onRemove: (id: string) => void;
-}) {
-  if (!ids.length) return null;
-  return (
-    <div className="mb-2 flex flex-wrap gap-1">
-      {ids.map((id) => (
-        <button
-          key={id}
-          type="button"
-          className="rounded-full border border-success/40 bg-success/15 px-2 py-0.5 text-[10px] font-medium"
-          onClick={() => onRemove(id)}
-        >
-          {labels[id] ?? prettyLabel(id)} ×
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function SearchableChips({
-  items,
-  selected,
-  onToggle,
-}: {
-  items: Array<{ id: string; label: string; keywords?: string[]; disabled?: boolean; title?: string }>;
-  selected: string[];
-  onToggle: (id: string) => void;
-}) {
-  const [q, setQ] = React.useState("");
-  const filtered = items.filter((item) => {
-    const needle = q.trim().toLowerCase();
-    if (!needle) return true;
-    return [item.id, item.label, ...(item.keywords ?? [])].join(" ").toLowerCase().includes(needle);
-  });
-  return (
-    <div>
-      <div className="relative mb-2">
-        <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-        <Input value={q} onChange={(event) => setQ(event.target.value)} placeholder="Search metrics…" className="h-8 pl-8 text-xs" />
-      </div>
-      <div className="flex max-h-52 flex-wrap gap-1.5 overflow-y-auto">
-        {filtered.map((item) => {
-          const active = selected.includes(item.id);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              title={item.title}
-              disabled={item.disabled}
-              className={cn(
-                "rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
-                active
-                  ? "border-success/40 bg-success/15 text-foreground"
-                  : "border-border/50 bg-background/50 text-muted-foreground hover:bg-muted/50",
-                item.disabled && "cursor-not-allowed border-dashed opacity-45",
-              )}
-              onClick={() => onToggle(item.id)}
-            >
-              {item.label}
-            </button>
-          );
-        })}
-        {!filtered.length ? <p className="text-[11px] text-muted-foreground">No matches.</p> : null}
-      </div>
-      <p className="mt-2 text-[10px] text-muted-foreground">Dimmed options don&apos;t fit the current selection; hover to see why.</p>
-    </div>
-  );
-}
-
-function GroupedChips({
-  groups,
-  selected,
-  onToggle,
-  reasonFor,
-}: {
-  groups: Array<{ group: string; items: Array<{ id: string; label: string }> }>;
-  selected: string[];
-  onToggle: (id: string) => void;
-  reasonFor: (id: string) => string | null;
-}) {
-  const [q, setQ] = React.useState("");
-  return (
-    <div>
-      <div className="relative mb-2">
-        <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-        <Input value={q} onChange={(event) => setQ(event.target.value)} placeholder="Search dimensions…" className="h-8 pl-8 text-xs" />
-      </div>
-      <div className="max-h-64 space-y-2 overflow-y-auto">
-        {groups.map(({ group, items }) => {
-          const needle = q.trim().toLowerCase();
-          const visible = items.filter((item) => !needle || `${item.id} ${item.label} ${group}`.toLowerCase().includes(needle));
-          if (!visible.length) return null;
-          return (
-            <div key={group}>
-              <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{group}</p>
-              <div className="flex flex-wrap gap-1.5">
-                {visible.map((item) => {
-                  const active = selected.includes(item.id);
-                  const reason = reasonFor(item.id);
-                  const disabled = Boolean(reason) && !active;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      disabled={disabled}
-                      title={reason ?? undefined}
-                      className={cn(
-                        "rounded-full border px-2.5 py-1 text-[11px] font-medium",
-                        active
-                          ? "border-success/40 bg-success/15 text-foreground"
-                          : "border-border/50 bg-background/50 text-muted-foreground hover:bg-muted/50",
-                        disabled && "cursor-not-allowed border-dashed opacity-45",
-                      )}
-                      onClick={() => onToggle(item.id)}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
   );
 }
 
@@ -2027,6 +1983,9 @@ export function ResultPreview({
   onFilterValue,
   pickHint,
   totalColumns,
+  pivot,
+  onPivotChange,
+  onNeedSecondDimension,
 }: {
   result: AnalyticsRunResponse;
   viz: AnalyticsVizKind;
@@ -2037,10 +1996,17 @@ export function ResultPreview({
   pickHint?: string;
   /** Additive metric columns that may be summed into a Total row. */
   totalColumns?: Set<string>;
+  /** Table drawn as rows × columns; uncontrolled when omitted. */
+  pivot?: boolean;
+  onPivotChange?: (pivot: boolean) => void;
+  /** Pivot was asked for but the result has one category: send the user to Dimensions. */
+  onNeedSecondDimension?: () => void;
 }) {
   const [insightDepth, setInsightDepth] = React.useState<InsightDepth>("executive");
   const [sort, setSort] = React.useState<{ column: string; desc: boolean } | null>(null);
-  const [pivoted, setPivoted] = React.useState(false);
+  const [ownPivot, setOwnPivot] = React.useState(false);
+  const pivoted = pivot ?? ownPivot;
+  const setPivoted = (next: boolean) => (onPivotChange ? onPivotChange(next) : setOwnPivot(next));
   const sortedRows = React.useMemo(() => sortRows(result.rows, sort), [result.rows, sort]);
   const comparison = (result.meta?.comparison ?? null) as AnalyticsComparison | null;
   const totals = React.useMemo(
@@ -2169,9 +2135,24 @@ export function ResultPreview({
         </div>
       );
     }
+    const pivotNeeds =
+      pivoted && !canPivot ? (
+        <div role="status" className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-info/30 bg-info/5 px-3 py-2 text-xs">
+          <span className="flex items-center gap-2">
+            <LayoutGrid className="size-3.5 shrink-0 text-info" />
+            Pivot needs two dimensions: the first becomes rows, the second columns (e.g. Brand and Month).
+          </span>
+          {onNeedSecondDimension ? (
+            <Button type="button" size="sm" variant="secondary" className="h-7" onClick={onNeedSecondDimension}>
+              Add a dimension
+            </Button>
+          ) : null}
+        </div>
+      ) : null;
     return (
       <div>
         {pivotToggle}
+        {pivotNeeds}
         <div className="max-h-[420px] overflow-auto rounded-xl border border-border/50">
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-surface-raised">

@@ -17,7 +17,14 @@ const ANALYSIS_PHRASE: Partial<Record<AnalyticsSpec["analysis"], string>> = {
   comparison: "Compare",
   trend: "Trend of",
   variance: "Above-average",
+  pareto: "Pareto (ABC) of",
+  quartiles: "Quartiles of",
+  outliers: "Outliers in",
+  indexed_trend: "Indexed growth of",
 };
+
+/** Analyses the API can add previous-period values to (see runner COMPARABLE_ANALYSES). */
+export const COMPARABLE_ANALYSES_IDS = new Set<AnalyticsSpec["analysis"]>(["basic", "breakdown", "comparison", "top_n", "bottom_n"]);
 
 /** Analyses that use only the first metric. */
 export const SINGLE_METRIC_ANALYSES = new Set<AnalyticsSpec["analysis"]>([
@@ -34,6 +41,10 @@ export const SINGLE_METRIC_ANALYSES = new Set<AnalyticsSpec["analysis"]>([
   "actual_vs_target",
   "above_average",
   "variance",
+  "pareto",
+  "quartiles",
+  "outliers",
+  "indexed_trend",
 ]);
 
 export const LIMITED_ANALYSES = new Set<AnalyticsSpec["analysis"]>([
@@ -190,10 +201,14 @@ export function recommendViz(spec: AnalyticsSpec): AnalyticsVizKind {
   const hasTime = dims.some((d) => TIME.has(d) || d.includes("month") || d.includes("date"));
 
   if (spec.analysis === "contribution") return hasTime ? "line" : "pie";
-  if (["top_n", "bottom_n", "ranking", "top_n_per_group", "growth_contribution"].includes(spec.analysis)) {
+  if (
+    ["top_n", "bottom_n", "ranking", "top_n_per_group", "growth_contribution", "pareto", "quartiles", "outliers"].includes(
+      spec.analysis,
+    )
+  ) {
     return "bar";
   }
-  if (["trend", "running_total", "moving_average"].includes(spec.analysis)) return "line";
+  if (["trend", "running_total", "moving_average", "indexed_trend"].includes(spec.analysis)) return "line";
   if (["period_growth", "yoy_growth"].includes(spec.analysis)) return dimCount > 1 ? "line" : "bar";
   if (metrics === 1 && dimCount === 0) return "kpi";
   if (hasTime && dimCount <= 2) return "line";
@@ -212,9 +227,13 @@ export function formatCell(value: unknown, column: string, metricFormat?: string
     return /^\d{4}-\d{2}-\d{2}(T00:00:00)?$/.test(text) ? text.slice(0, 10) : text;
   }
   if (PERCENT_COLUMN.test(column) || column.endsWith("_pct")) return `${value.toFixed(1)}%`;
-  if (column === "rank" || column === "dense_rank" || column === "row_number" || column === "year") {
+  if (column === "rank" || column === "dense_rank" || column === "row_number" || column === "year" || column === "quartile") {
     return String(value);
   }
+  // Scores, not amounts: never shown as currency.
+  if (column === "z_score") return value.toFixed(2);
+  if (column.startsWith("index_")) return value.toFixed(1);
+  if (column.startsWith("stddev_")) return value.toLocaleString("en-IN", { maximumFractionDigits: 1 });
   const currency =
     (metricFormat === "currency" || isMonetaryColumn(column)) &&
     !/(units|orders|count|salespeople)/.test(column);
@@ -237,6 +256,10 @@ export function columnLabel(column: string): string {
     contribution_to_change_pct: "Share of change %",
     cumulative_share_pct: "Cumulative share %",
     above_average_pct: "Above average %",
+    abc_class: "ABC class",
+    percentile_pct: "Percentile",
+    z_score: "z-score",
+    outlier_flag: "Outlier",
     change_pct: "Change %",
     mom_growth_pct: "MoM growth %",
     qoq_growth_pct: "QoQ growth %",

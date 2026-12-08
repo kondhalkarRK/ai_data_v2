@@ -414,6 +414,10 @@ export type AnalyticsAnalysisKind =
   | "growth_contribution"
   | "actual_vs_target"
   | "above_average"
+  | "pareto"
+  | "quartiles"
+  | "outliers"
+  | "indexed_trend"
   /** Saved before the redesign: Standard and Above average. */
   | "breakdown"
   | "variance";
@@ -572,7 +576,19 @@ export interface AnalyticsCapabilities {
     /** Next level of the pack hierarchy (make → vehicle type → model). */
     drillTo?: string | null;
   }>;
-  analyses: Array<{ id: AnalyticsAnalysisKind; label: string; group: string; description: string; requirement: string }>;
+  analyses: Array<{
+    id: AnalyticsAnalysisKind;
+    label: string;
+    group: string;
+    description: string;
+    requirement: string;
+    /** Shape rules (older API builds omit them; the builder then falls back to Standard rules). */
+    time?: "required" | "optional" | "forbidden";
+    minCategories?: number;
+    maxCategories?: number;
+    maxDimensions?: number;
+    additiveOnly?: boolean;
+  }>;
   filterDomains: Array<{ id: string; label: string }>;
   datePresets: Array<{ id: string; label: string }>;
   dataAsOf?: string | null;

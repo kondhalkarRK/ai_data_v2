@@ -42,6 +42,10 @@ AnalyticsAnalysisKind = Literal[
     "actual_vs_forecast",
     "above_average",
     "divergence",
+    "pareto",
+    "quartiles",
+    "outliers",
+    "indexed_trend",
     # Saved before the redesign: "breakdown" is Standard, "variance" is Above average.
     "breakdown",
     "variance",
@@ -261,6 +265,12 @@ class AnalysisCapability(ApiModel):
     group: str
     description: str
     requirement: str
+    # The shape rules, so the builder can ask for exactly the fields this analysis needs.
+    time: Literal["required", "optional", "forbidden"] = "optional"
+    min_categories: int = 0
+    max_categories: int = 3
+    max_dimensions: int = 3
+    additive_only: bool = False
 
 
 class FilterDomainCapability(ApiModel):

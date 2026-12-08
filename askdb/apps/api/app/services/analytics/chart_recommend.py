@@ -20,7 +20,7 @@ def recommend_viz(spec: AnalyticsSpec) -> AnalyticsVizKind:
         return "donut"
     if spec.analysis in {"top_n", "bottom_n", "ranking"}:
         return "bar"
-    if spec.analysis in {"trend", "running_total", "moving_average", "period_growth"}:
+    if spec.analysis in {"trend", "running_total", "moving_average", "period_growth", "indexed_trend"}:
         return "line"
     if metrics == 1 and dim_count == 0:
         return "kpi"

@@ -394,7 +394,8 @@ class _Compiler:
             raise BuilderCompileError(f"'{analysis}' can't be limited to a list of years or months")
         query: BuilderQuery = handler()
         query.analysis = analysis
-        query.metric_format = self.metric_def.format
+        # A renderer whose value is a plain score (index, z-score) sets its own format.
+        query.metric_format = query.metric_format or self.metric_def.format
         query.date_label = self.window.label if self.window else None
         query.fact_table = self.physical
         query.date_column = self.date_column
@@ -814,6 +815,105 @@ ORDER BY {", ".join([*partition, f"{m} DESC"])}
 LIMIT {MAX_ROWS if partition else self.spec.limit}"""
         query = self._query(sql, self._title(prefix="Above-average"))
         query.overlay_columns = [m, f"average_{m}"]
+        return query
+
+    def _render_pareto(self) -> BuilderQuery:
+        """80/20: cumulative share in descending order; A = first 80%, B = next 15%, C = rest."""
+        dim = self.cat_dims[0]
+        m = self.metric.alias
+        order = f"{m} DESC NULLS LAST, {dim.alias}"
+        sql = f"""WITH base AS (
+  {_indent(self._aggregate()[0])}
+), shares AS (
+  SELECT base.*,
+         100.0 * {m} / NULLIF(SUM({m}) OVER (), 0) AS {m}_share_pct,
+         100.0 * SUM({m}) OVER (ORDER BY {order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+           / NULLIF(SUM({m}) OVER (), 0) AS cumulative_share_pct
+  FROM base
+)
+SELECT shares.*,
+       CASE WHEN cumulative_share_pct - {m}_share_pct < 80 THEN 'A'
+            WHEN cumulative_share_pct - {m}_share_pct < 95 THEN 'B'
+            ELSE 'C' END AS abc_class
+FROM shares
+ORDER BY {order}
+LIMIT {MAX_ROWS}"""
+        query = self._query(sql, self._title(prefix="Pareto (ABC) of"))
+        query.notes.append(
+            "A = the values that make up the first 80% of the total, B = the next 15%, C = the rest."
+        )
+        return query
+
+    def _render_quartiles(self) -> BuilderQuery:
+        dim = self.cat_dims[0]
+        m = self.metric.alias
+        sql = f"""WITH base AS (
+  {_indent(self._aggregate()[0])}
+)
+SELECT base.*,
+       NTILE(4) OVER (ORDER BY {m} DESC NULLS LAST, {dim.alias}) AS quartile,
+       100.0 * PERCENT_RANK() OVER (ORDER BY {m} NULLS FIRST) AS percentile_pct
+FROM base
+ORDER BY {m} DESC NULLS LAST, {dim.alias}
+LIMIT {MAX_ROWS}"""
+        query = self._query(sql, self._title(prefix="Quartiles of"))
+        query.notes.append(
+            "Quartile 1 is the top 25%. Percentile is the share of values below this one."
+        )
+        return query
+
+    def _render_outliers(self) -> BuilderQuery:
+        dim = self.cat_dims[0]
+        m = self.metric.alias
+        z = f"({m} - average_{m}) / NULLIF(stddev_{m}, 0)"
+        sql = f"""WITH base AS (
+  {_indent(self._aggregate()[0])}
+), stats AS (
+  SELECT base.*,
+         AVG({m}) OVER () AS average_{m},
+         STDDEV_SAMP({m}) OVER () AS stddev_{m}
+  FROM base
+)
+SELECT stats.*,
+       {z} AS z_score,
+       CASE WHEN {z} >= 2 THEN 'High outlier'
+            WHEN {z} <= -2 THEN 'Low outlier'
+            ELSE 'Typical' END AS outlier_flag
+FROM stats
+ORDER BY ABS({z}) DESC NULLS LAST, {dim.alias}
+LIMIT {MAX_ROWS}"""
+        query = self._query(sql, self._title(prefix="Outliers in"))
+        query.value_column = "z_score"
+        query.metric_format = "number"
+        query.notes.append(
+            "z-score = how many standard deviations a value sits from the average; "
+            "2 or more either way is flagged as an outlier."
+        )
+        return query
+
+    def _render_indexed_trend(self) -> BuilderQuery:
+        assert self.time_dim is not None
+        m = self.metric.alias
+        partition = [d.alias for d in self.cat_dims]
+        over = (f"PARTITION BY {', '.join(partition)} " if partition else "") + (
+            f"ORDER BY {self.time_dim.alias} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+        )
+        index = f"index_{m}"
+        order = ", ".join([*partition, self.time_dim.alias])
+        sql = f"""WITH base AS (
+  {_indent(self._aggregate()[0])}
+)
+SELECT base.*,
+       100.0 * {m} / NULLIF(FIRST_VALUE({m}) OVER ({over}), 0) AS {index}
+FROM base
+ORDER BY {order}
+LIMIT {MAX_ROWS}"""
+        query = self._query(sql, self._title(prefix="Indexed growth of", suffix="(start = 100)"))
+        query.value_column = index
+        query.metric_format = "number"
+        query.notes.append(
+            "Each series is 100 in its first period; 120 means 20% above where it started."
+        )
         return query
 
     # -- variance --
