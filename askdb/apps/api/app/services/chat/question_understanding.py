@@ -156,6 +156,9 @@ class QuestionPlan:
     # The rows the answer showed ("these dealers" in a follow-up): their dimension and labels.
     result_dimension: str | None = None
     result_values: tuple[str, ...] = ()
+    # "This quarter vs last quarter": the period compared with the one before it (same
+    # elapsed days) or with the same period a year earlier.
+    compare_to: str | None = None
 
     @property
     def has_time_scope(self) -> bool:

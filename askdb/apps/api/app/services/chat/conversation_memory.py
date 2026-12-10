@@ -478,6 +478,8 @@ def validated_plan_is_structured(plan_dict: dict[str, Any]) -> bool:
         # Row labels of the answer (dimension values from the warehouse, not user text).
         "resultDimension",
         "resultValues",
+        # previous_period / previous_year (a fixed choice, not user text).
+        "compareTo",
     }
     if not allowed_top.issuperset(plan_dict.keys()):
         return False

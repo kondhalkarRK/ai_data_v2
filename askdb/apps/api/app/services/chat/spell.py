@@ -39,6 +39,8 @@ _COMMON = frozenset(
     shown show kept keep like line lines list most must name next once ones part past
     plus rest rise rose seen sets size sort such sure take tell test that this those
     true type used user very want well went whom whose wide word work zero
+    change changed changes changing chart charts drove drive driven drives drop dropped
+    contributed contribute contributes compared compares grew grow grows fell fall falls
     """.split()  # noqa: SIM905
 )
 _PHRASES: tuple[tuple[str, str], ...] = (
@@ -100,6 +102,10 @@ def _closest(word: str, vocabulary: Iterable[str]) -> str | None:
         if target[0] != word[0] or abs(len(target) - len(word)) > limit:
             continue
         distance = edit_distance(word, target)
+        # Two edits only for a word that keeps its ending: "perfomance" is a typo, but
+        # "changed" is a real word, not "channel".
+        if distance == 2 and target[-1] != word[-1]:
+            continue
         if distance <= limit:
             best.append((distance, abs(len(target) - len(word)), target))
     if not best:

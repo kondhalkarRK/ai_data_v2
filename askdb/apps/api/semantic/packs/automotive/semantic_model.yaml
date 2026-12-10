@@ -536,7 +536,7 @@ value_domains:
 
 business_entities:
   - {name: Sales Transaction, table: fact_sales, description: A single vehicle sale event}
-  - {name: Vehicle, table: dim_carline, description: A vehicle product in the catalogue (Sedan, SUV, Hatchback, …)}
+  - {name: Vehicle, table: dim_carline, description: "A vehicle product in the catalogue (Sedan, SUV, Hatchback, …)"}
   - {name: Salesperson, table: dim_salesman, description: A member of the sales team (person — not a dealer)}
   - {name: Colour Variant, table: dim_color, description: A paint option for a vehicle}
   - {name: Region, table: dim_region, description: A geographic sales territory}

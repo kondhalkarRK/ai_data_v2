@@ -83,3 +83,6 @@ Thumbs.db
 
 # Private office database snapshots, review batches and backups.
 /data/staging/
+
+# Nightly AI Chat check results (scripts/nightly_chat_check.py).
+/reports/nightly/

@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -267,7 +268,37 @@ def _verified(path: str, stamp: int) -> dict[str, str]:
     return {
         normalize(str(item["question"])): " ".join(str(item["reads_as"]).split())
         for item in raw.get("verified") or []
-        if item.get("question") and item.get("reads_as")
+        # An entry with a locked plan is answered from the plan, not re-read from text.
+        if item.get("question") and item.get("reads_as") and not isinstance(item.get("plan"), dict)
+    }
+
+
+def verified_plan(
+    industry: Industry, question: str, packs_dir: str | None = None
+) -> dict[str, Any] | None:
+    """A locked plan for a question, from ``verified_questions.yaml`` (``plan:``).
+
+    Stronger than ``reads_as``: the exact plan an answer was confirmed with (the Chat quality
+    page offers it for thumbs-up answers), so the question gets the same answer every time,
+    with no AI call and no re-reading.
+    """
+    root = Path(packs_dir) if packs_dir else APP_ROOT / "semantic" / "packs"
+    path = root / industry.value / "verified_questions.yaml"
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    return _verified_plans(str(path), stamp).get(normalize(question))
+
+
+@lru_cache(maxsize=8)
+def _verified_plans(path: str, stamp: int) -> dict[str, dict[str, Any]]:
+    del stamp
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return {
+        normalize(str(item["question"])): dict(item["plan"])
+        for item in raw.get("verified") or []
+        if item.get("question") and isinstance(item.get("plan"), dict) and item["plan"].get("metric")
     }
 
 

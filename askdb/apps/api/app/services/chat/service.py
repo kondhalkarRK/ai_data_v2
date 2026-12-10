@@ -35,10 +35,13 @@ from app.services.chat.ai_plan import (
     pack_default_reading,
     plan_with_ai,
     same_reading,
+    step_filter_keeps_all,
+    unsupported_clarification,
 )
 from app.services.chat.chat_vocabulary import (
     all_vocabularies,
     load_chat_vocabulary,
+    verified_plan,
     verified_reading,
 )
 from app.services.chat.clarification import (
@@ -117,7 +120,7 @@ from app.services.chat.query_router import (
     plan_entities,
     route_question,
 )
-from app.services.chat.question_understanding import QuestionPlan
+from app.services.chat.question_understanding import ExtractedFilter, QuestionPlan
 from app.services.chat.response_meta import (
     QueryTimings,
     build_insights,
@@ -130,6 +133,7 @@ from app.services.chat.response_meta import (
     source_database_label,
     sql_diff_lines,
 )
+from app.services.chat.result_checks import result_checks
 from app.services.chat.semantic_context import (
     build_allowed_schema,
     build_domain_sql_hints,
@@ -423,6 +427,74 @@ class ChatService:
             await self._analytics.execute(text("SET TRANSACTION READ ONLY"))
         except Exception:
             logger.debug("Analytics connection recovery failed", exc_info=True)
+
+    async def _run_first_step(
+        self,
+        first: QuestionPlan,
+        dimension: str,
+        second: QuestionPlan,
+        question: str,
+        catalog: Catalog,
+    ) -> tuple[QuestionPlan, str]:
+        """Run step 1 of a two-step plan and filter step 2 to its top items.
+
+        Step 1 is governed compiler SQL, run with the same safety check, region scope and
+        timeout as any answer. If it can't run or finds nothing, step 1 itself is answered.
+        """
+        reading = interpretation(first)
+        compiled = compile_v2(first, question, catalog)
+        domain = catalog.domain_for_dimension(dimension)
+        ok_scope, _ = revalidate_plan_for_scope(first, question, self._region_scope)
+        if (
+            compiled.sql is None
+            or compiled.query is None
+            or not compiled.query.category_columns
+            or domain is None
+            or not ok_scope
+            or not sql_is_safe(compiled.sql)[0]
+        ):
+            return first, f"Answered the first part only ({reading})."
+        column = compiled.query.category_columns[0]
+        try:
+            timeout_ms = int(self._settings.nlq_sql_timeout_seconds * 1000)
+            await self._analytics.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+            result = await self._analytics.execute(text(compiled.sql))
+            rows = result.mappings().all()
+        except Exception:
+            logger.warning("chat_first_step failed question=%r", question[:180], exc_info=True)
+            await self._recover_analytics()
+            return first, f"Answered the first part only ({reading})."
+        values: list[str] = []
+        for row in rows:
+            value = row.get(column)
+            if value is not None and str(value) not in values:
+                values.append(str(value))
+            if len(values) >= max(1, first.limit):
+                break
+        if not values:
+            return first, f"Nothing matched the first part ({reading}), so that is shown."
+        lead = f"First, {reading[:1].lower() + reading[1:]}: {', '.join(values)}."
+        if step_filter_keeps_all(second, dimension):
+            logger.info("chat_first_step question=%r values=%s (share: unfiltered)", question[:180], values)
+            return second, (
+                f"{lead} Below are the shares for every {domain.name.lower()}, so "
+                f"{' and '.join(values)} can be compared over time."
+            )
+        name = domain.name
+        step_filter = ExtractedFilter(
+            column=domain.qualified_column,
+            operator="IN" if len(values) > 1 else "=",
+            value=values[0],
+            label=f"{name} in ({', '.join(values)})" if len(values) > 1 else f"{name} = {values[0]}",
+            values=tuple(values) if len(values) > 1 else (),
+        )
+        kept = [f for f in second.filters if f.column != domain.qualified_column]
+        logger.info("chat_first_step question=%r values=%s", question[:180], values)
+        return (
+            replace(second, filters=[*kept, step_filter]),
+            f"{lead} Below is the second part for "
+            + ("those." if len(values) > 1 else f"{values[0]}."),
+        )
 
     async def _discover_unknown_values(self, terms: list[str]) -> ValueDictionarySnapshot | None:
         """Targeted catalog lookup for names the dictionary does not know (e.g. a new brand).
@@ -1107,6 +1179,32 @@ class ChatService:
         ai_mode = self._settings.chat_ai_plan
         ai_outcome: AiPlanOutcome | None = None
         ai_cached_plan = False
+        ai_fell_back = False  # the AI was asked but its reading was not used: say so
+        # AI-written SQL only when opted in, or when the AI isn't the primary reader.
+        allow_ai_sql = self._settings.chat_ai_sql_enabled or ai_mode != "primary"
+        ai_notes: list[str] = []  # told with the answer (step 1's result, uncovered parts)
+        ai_args_rules_plan: QuestionPlan | None = None  # the keyword reading, for "Did you mean"
+        # A plan confirmed for this exact question (verified_questions.yaml, `plan:`): the same
+        # answer every time, no AI call, no re-reading. Ignored if the pack no longer compiles it.
+        locked_state = None if prior_state else verified_plan(self._industry, question)
+        locked_used = False
+        if locked_state is not None and semantic_pack is not None:
+            locked = state_to_plan(self._industry, locked_state)
+            if compile_v2(locked, question, Catalog(self._industry, semantic_pack)).sql:
+                turn = turn_from_plan(
+                    self._industry,
+                    question,
+                    locked,
+                    pack=semantic_pack,
+                    allowed_schema=allowed_schema,
+                    resolution=turn.resolution,
+                )
+                reinterpreted = interpretation(locked)
+                verified = reinterpreted
+                locked_used = True
+                profile.route_source = "verified_plan"
+            else:
+                logger.warning("verified plan no longer compiles question=%r", question[:180])
         if (
             ai_mode != "off"
             and llm_ready
@@ -1136,7 +1234,14 @@ class ChatService:
                     if turn.plan is not None
                     else None
                 ),
+                # The keyword reading: a hint for the AI and a check on it, never an override.
+                "rules_plan": (
+                    ((turn.planned.understood if turn.planned else None) or turn.plan)
+                    if turn.plan is not None and turn.clarification is None
+                    else None
+                ),
             }
+            ai_args_rules_plan = ai_args["rules_plan"]
             rules_answer =_rules_answer(turn, ai_catalog, self._settings.chat_engine)
             if ai_mode == "shadow":
                 rules_plan = (
@@ -1187,10 +1292,23 @@ class ChatService:
                         )
                     )
                     if ai_outcome.status == "planned" and ai_outcome.plan is not None:
+                        answer_plan = ai_outcome.plan
+                        ai_notes.extend(ai_outcome.notes)
+                        if ai_outcome.first_step is not None and ai_outcome.first_step_dimension:
+                            # Two steps: run step 1, then step 2 on step 1's top items.
+                            yield _sse("stage", {"stage": "first_step"})
+                            answer_plan, step_note = await self._run_first_step(
+                                ai_outcome.first_step,
+                                ai_outcome.first_step_dimension,
+                                ai_outcome.plan,
+                                question,
+                                ai_catalog,
+                            )
+                            ai_notes.insert(0, step_note)
                         ai_turn = turn_from_plan(
                             self._industry,
                             question,
-                            ai_outcome.plan,
+                            answer_plan,
                             pack=semantic_pack,
                             allowed_schema=allowed_schema,
                             contextual=ai_outcome.contextual,
@@ -1206,14 +1324,56 @@ class ChatService:
                         turn = ai_turn
                         reinterpreted = ai_outcome.reading
                         profile.route_source = "ai_plan"
+                    elif ai_outcome.status == "clarify" and ai_outcome.clarification is not None:
+                        # The AI asks rather than guess (periods it could not settle, a name
+                        # nothing matches); the rules must not answer over its question.
+                        logger.info(
+                            "chat_ai_plan_clarify mode=%s question=%r error=%s",
+                            ai_mode,
+                            question[:180],
+                            ai_outcome.error,
+                        )
+                        turn = replace(
+                            turn,
+                            clarification=ai_outcome.clarification,
+                            clarify_reason="ambiguous",
+                            governed_sql=None,
+                        )
+                        profile.route_source = "ai_plan"
+                    elif ai_outcome.status == "unsupported" and (
+                        unsupported := unsupported_clarification(
+                            ai_outcome.error or "",
+                            (turn.planned.understood if turn.planned else None) or turn.plan,
+                            question,
+                        )
+                    ):
+                        # The AI read the question and says it can't be answered as asked; the
+                        # rules' reading is offered as an option, not answered over it.
+                        logger.info(
+                            "chat_ai_plan_unsupported question=%r reason=%s",
+                            question[:180],
+                            ai_outcome.error,
+                        )
+                        turn = replace(
+                            turn,
+                            clarification=unsupported,
+                            clarify_reason="ambiguous",
+                            governed_sql=None,
+                        )
+                        profile.route_source = "ai_plan"
                     else:
+                        ai_fell_back = True
                         logger.info(
                             "chat_ai_plan_fallback mode=%s status=%s error=%s",
                             ai_mode,
                             ai_outcome.status,
                             ai_outcome.error,
                         )
-        ai_planned = ai_cached_plan or (ai_outcome is not None and ai_outcome.status == "planned")
+        ai_planned = (
+            ai_cached_plan
+            or locked_used
+            or (ai_outcome is not None and ai_outcome.status == "planned")
+        )
         if ai_planned:
             pass  # the older AI restatement steps below are the fallback, not needed here
         elif (
@@ -1606,8 +1766,28 @@ class ChatService:
         notes = [*turn.spelling_notes, *resolution_notes(turn.resolution)]
         if reinterpreted:
             notes.insert(0, f"I read this as \u201c{reinterpreted}\u201d.")
+        elif plan is not None and not (follow_up_interpretation and turn.contextual):
+            # Always say how the question was read, so a misreading is visible at once.
+            notes.insert(0, f"I read this as \u201c{interpretation(plan)}\u201d.")
         if follow_up_interpretation and turn.contextual:
             notes.insert(0, f"{follow_up_interpretation}.")
+        if profile.route_source == "ai_plan" and plan is not None:
+            # One click to the other readings: the keyword reading when it differs, then the
+            # closest alternatives from the semantic layer.
+            keyword = ai_args_rules_plan
+            shown = interpretation(plan)
+            alternate_interpretations = [
+                item
+                for item in dict.fromkeys(
+                    [
+                        *([interpretation(keyword)] if keyword is not None else []),
+                        *interpretation_options(
+                            plan, industry=self._industry, question=question, limit=3
+                        ),
+                    ]
+                )
+                if item != shown and item != reinterpreted
+            ][:3]
         if turn.validation_error:
             logger.warning("Governed SQL failed plan validation: %s", turn.validation_error)
 
@@ -1631,7 +1811,40 @@ class ChatService:
                 yield frame
             return
 
-        if route_decision.path == "llm_reasoning":
+        if route_decision.path == "llm_reasoning" and not allow_ai_sql:
+            # Governed answers only: no AI-written SQL in front of users.
+            logger.info("chat_ai_sql_blocked question=%r reason=%s", question[:180], route_decision.reason)
+            if governed_sql:
+                route_decision.governed_fallback = True
+            else:
+                options = list(
+                    dict.fromkeys(
+                        [
+                            interpretation(plan),
+                            *interpretation_options(plan, industry=self._industry, question=question),
+                        ]
+                    )
+                )[:4]
+                message = (
+                    "I can't answer this exactly with the governed data model yet. "
+                    "The closest questions I can answer are:"
+                )
+                async for frame in finish_without_sql(
+                    path="clarification",
+                    narrative=message,
+                    event="clarification",
+                    payload={
+                        "kind": "clarify",
+                        "title": "Not supported as asked",
+                        "question": message,
+                        "options": options,
+                    },
+                    ambiguity=True,
+                    alternates=options,
+                ):
+                    yield frame
+                return
+        elif route_decision.path == "llm_reasoning":
             yield _sse("stage", {"stage": "llm", "reason": route_decision.reason})
             llm_t0 = time.perf_counter()
 
@@ -1743,8 +1956,15 @@ class ChatService:
                 else planned.title
             )
             yield _sse("stage", {"stage": "template", "title": title})
+        notes[:0] = ai_notes
         if self._ai_paused_until:
             notes.append(_ai_paused_note(self._ai_paused_until))
+        elif ai_fell_back:
+            notes.append(
+                "This was answered by the governed rules without the AI reading (the AI was "
+                "unavailable or its reading did not pass the checks), so please check how the "
+                "question was read above."
+            )
         narrative += " ".join(notes)
 
         if scenario is not None:
@@ -1817,7 +2037,7 @@ class ChatService:
                         engine_used, repaired_ok, validation_status = "v1", True, "passed"
                     except Exception:
                         await self._recover_analytics()
-                if not repaired_ok and llm_ready:
+                if not repaired_ok and llm_ready and allow_ai_sql:
                     repaired = await self._llm_repair(
                         question=turn.question,
                         plan=plan,
@@ -2034,6 +2254,12 @@ class ChatService:
             and kept is not None
             and len(rows) >= kept
         ) and not (top_n and len(rows) >= top_n)
+        # Checks on the result itself (partial periods, shares over 100%, new items, a
+        # one-row ranking): said with the answer, never hidden.
+        checked = result_checks(plan, columns, rows, data_as_of)
+        if checked:
+            logger.info("chat_result_checks question=%r notes=%s", question[:180], checked)
+            narrative = f"{narrative} {' '.join(checked)}".strip()
         insights = build_insights(
             narrative=narrative,
             columns=columns,

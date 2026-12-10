@@ -683,7 +683,37 @@ LIMIT {MAX_ROWS}"""
         ]
         return where, joins, bucket, period_label
 
+    def _render_period_compare(self) -> BuilderQuery:
+        """The total for the selected period against the one before (same elapsed span)."""
+        where, joins, bucket, period_label = self._compared_periods()
+        m_expr = self.metric.expression.format(alias=self.alias)
+        m = self.metric.alias
+        sql = f"""WITH bucketed AS (
+  SELECT {bucket} AS period_bucket,
+         {m_expr} AS {m}
+  FROM {self.physical} {self.alias}
+  {chr(10).join("  " + j for j in joins).strip()}
+  WHERE {" AND ".join(where)}
+  GROUP BY {bucket}
+), compared AS (
+  SELECT COALESCE(MAX({m}) FILTER (WHERE period_bucket = 'current'), 0) AS current_{m},
+         COALESCE(MAX({m}) FILTER (WHERE period_bucket = 'previous'), 0) AS previous_{m}
+  FROM bucketed
+)
+SELECT compared.*,
+       current_{m} - previous_{m} AS change_{m},
+       100.0 * (current_{m} - previous_{m}) / NULLIF(previous_{m}, 0) AS change_pct
+FROM compared"""
+        query = self._query(sql, self._title(prefix="Period comparison:", suffix=f"({period_label})"))
+        query.value_column = f"change_{m}"
+        query.overlay_columns = [f"current_{m}", f"previous_{m}"]
+        query.notes.append(f"Compares the {period_label}.")
+        query.date_label = period_label
+        return query
+
     def _render_growth_contribution(self) -> BuilderQuery:
+        if not self.cat_dims:
+            return self._render_period_compare()
         dim = self.cat_dims[0]
         where, joins, bucket, period_label = self._compared_periods()
         expr = _dimension_expression(dim)

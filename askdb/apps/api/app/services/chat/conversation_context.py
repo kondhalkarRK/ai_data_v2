@@ -142,6 +142,7 @@ def plan_state(plan: QuestionPlan) -> dict[str, Any]:
         "aggregation": plan.aggregation,
         "resultDimension": plan.result_dimension,
         "resultValues": list(plan.result_values),
+        "compareTo": plan.compare_to,
         "filters": [
             {
                 "column": item.column,
@@ -185,6 +186,11 @@ def state_to_plan(industry: Industry, state: dict[str, Any]) -> QuestionPlan:
         glossary_hits=["prior turn"],
         result_dimension=state.get("resultDimension"),
         result_values=tuple(str(v) for v in state.get("resultValues") or ()),
+        compare_to=(
+            state.get("compareTo")
+            if state.get("compareTo") in {"previous_period", "previous_year"}
+            else None
+        ),
     )
 
 

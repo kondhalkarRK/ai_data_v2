@@ -770,6 +770,34 @@ export function ChatQualityPanel() {
           )}
         </CardContent>
       </Card>
+
+      <Card>
+        <CardContent className="space-y-3 pt-5">
+          <CardTitle className="text-sm">Confirmed answers to lock</CardTitle>
+          <CardDescription>
+            Thumbs-up answers. Paste the entry into the pack&apos;s verified_questions.yaml and the question
+            always gets this exact plan, with no AI call.
+          </CardDescription>
+          {data.lockCandidates?.length ? (
+            <ul className="divide-y divide-border/50">
+              {data.lockCandidates.map((item) => (
+                <li key={item.responseId} className="space-y-1.5 py-3 text-sm">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="font-medium">{item.question}</span>
+                    <span className="text-xs text-muted-foreground">{item.aiPlanned ? "read by AI" : "read by rules"}</span>
+                  </div>
+                  {item.readAs ? <p className="text-xs text-muted-foreground">Read as: {item.readAs}</p> : null}
+                  <Button size="sm" variant="secondary" onClick={() => void copy(item.responseId, item.lockedEntry)}>
+                    {copied === item.responseId ? "Copied" : "Copy lock entry"}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">No thumbs-up answers waiting to be locked.</p>
+          )}
+        </CardContent>
+      </Card>
       {data.truncated ? (
         <p className="text-xs text-muted-foreground">Only the most recent 5,000 questions are counted.</p>
       ) : null}

@@ -170,8 +170,14 @@ class Settings(BaseSettings):
     # Phase 8 (CHAT_AI_PLAN): the AI reads the question into a checked plan; the compiler
     # writes SQL. off = rules only; shadow = rules answer, the AI plan is logged beside them;
     # rescue = the AI plan is tried only where the rules would ask or give up; primary = the
-    # AI plan first for new questions, rules as the fallback. Any AI failure -> rules.
-    chat_ai_plan: Literal["off", "shadow", "rescue", "primary"] = "off"
+    # AI plan first for new questions, rules as the fallback (labelled). Primary is the
+    # default: the AI reads every new data question; rules and the semantic layer support it.
+    chat_ai_plan: Literal["off", "shadow", "rescue", "primary"] = "primary"
+    # AI-written SQL (the escape lane when no compiler shape fits, and AI repair of SQL the
+    # database rejected). Off: with the AI planning (primary), answers come only from the
+    # governed compiler; a question it can't shape is asked back instead. Opt in to allow it
+    # (always labelled "AI-generated").
+    chat_ai_sql_enabled: bool = False
     # Let the LLM rephrase a question into governed vocabulary before asking the user.
     nlq_llm_interpretation: bool = True
     # Entity Catalog refresh in the background at startup (best effort, per industry).

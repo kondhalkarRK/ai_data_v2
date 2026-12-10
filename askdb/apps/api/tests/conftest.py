@@ -26,6 +26,9 @@ os.environ.setdefault("AUTH_BYPASS", "false")
 os.environ.setdefault("TRUSTED_HOSTS", "testserver,localhost")
 # A local .env may switch the weekly quota off for manual testing; tests always enforce it.
 os.environ.setdefault("LLM_QUOTA_ENABLED", "true")
+# The app reads questions with the AI first (CHAT_AI_PLAN=primary). Unit tests stay on the
+# rules path so no test makes a provider call; AI-plan tests drive plan_with_ai themselves.
+os.environ.setdefault("CHAT_AI_PLAN", "off")
 from app.api.deps import get_app_session, get_registry
 from app.auth.rate_limit import FixedWindowRateLimiter
 from app.core.config import Settings, get_settings

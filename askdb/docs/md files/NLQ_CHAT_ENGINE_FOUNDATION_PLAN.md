@@ -638,8 +638,8 @@ Item (c) above is therefore dropped for now.
 
 ### Phase 8 (proposed 2026-12-07): the AI reads the question into a plan
 
-**Status (2026-12-07):** built and measured (8A, results below). `CHAT_AI_PLAN` still defaults to
-`off`; switching it on is the user's decision. Code: `services/chat/ai_plan.py` (context, format,
+**Status (2026-12-10):** `CHAT_AI_PLAN` defaults to `primary` (user decision, see "Phase 8C/8E"
+below). Earlier: built and measured (8A, results below). Code: `services/chat/ai_plan.py` (context, format,
 checks, AI call), `pipeline.turn_from_plan`, `semantic_query_planner.semantic_query_for_plan`, the
 mode switch in `ChatService.ask_stream`. Tests: `tests/unit/test_ai_plan.py`. Hold-out set:
 `tests/golden/automotive_holdout.yaml`.
@@ -775,6 +775,25 @@ paused (`services.llm.pause_ai`, request-scoped, see the "Quota" line below). Ve
 with a used-up quota: "hi" got the greeting, "revenue by make in 2025" was answered with the
 note, the misspelt Safari question asked "Did you mean Safari?", and no AI provider call was
 made. Tests: `tests/unit/test_chat_ai_paused.py`.
+
+#### Phase 8C/8E (2026-12-09/10): the AI reads first; rules and the semantic layer are its harness
+Decision (user): the LLM reads every new data question; rules and the semantic layer support
+and check it, they never overrule it. `CHAT_AI_PLAN` now defaults to `primary`.
+
+| Stage | What it does | Where |
+|---|---|---|
+| 1. AI first | Primary by default. The parser no longer overrides the AI's period; it fills one the AI left out and checks the rest: a named period the plan doesn't answer means one retry, then a question to the user. The AI's own "ask" / "unsupported" reach the user (the rules no longer answer over them). A rules fallback is labelled. | `ai_plan._period`, `period_conflict`, service |
+| 2. Say what users ask | `compare` (previous period / previous year, same elapsed days; a total or one split; the compiler's growth comparison now also works without a dimension). `then`: a second step run on step 1's top items (a share step keeps every value). | `build_plan`, `_second_step`, `ChatService._run_first_step`, compiler `_render_period_compare` |
+| 3. Nothing dropped silently | Question parts ("…, and how…") must each be answered, or listed in `unanswered` and told to the user. Spell-checker no longer turns real words into field names. "last 4 quarters" is a period, not a top-4. | `question_parts`, `spell.py`, `_COUNT` |
+| 4. Shrink the room to be wrong | (1) The prompt carries a semantic brief from the pack: glossary meanings and rules, entities, hierarchies, domain rules (SQL-level rules left to the compiler) and the keyword reading as a hint. (2) Cross-check: a measure or split the wording plainly names must be in the plan; else retry, then the user picks between readings. (6) `CHAT_AI_SQL_ENABLED` (default off): in primary mode no AI-written SQL reaches users; an unshaped question is asked back. | `semantic_brief`, `reading_conflicts`, service |
+| 5. Catch wrong-looking results | Partial first/last period, shares over 100%, items with no earlier value, a one-row ranking: said with the answer. | `result_checks.py` |
+| 6. Visible and fixable | Every answer says "I read this as …"; AI answers offer the keyword reading and close alternatives as "Did you mean" chips. Thumbs-up answers appear on Admin → Chat quality as lock candidates; a pasted `plan:` entry in `verified_questions.yaml` locks the exact plan (0 tokens, same answer every time). `scripts/nightly_chat_check.py` runs the golden set and flags regressions against the previous night. | service, `quality.py`, `chat_vocabulary.verified_plan` |
+
+Live checks (Gemini, real data to 2026-11-23): this quarter vs last quarter; region share last
+quarter and over 4 quarters; top 3 makes by growth and their dealers; Hyundai YTD vs last year by
+model; top 5 dealers by units; profit margin (refused with the closest answerable reading) all
+answered correctly. Open: provider latency (3–24 s, occasional timeouts) needs a model-tier
+decision; the full golden / hold-out run is pending on the office laptop.
 
 #### Fallback plan
 - **Per question.** AI timeout, quota exhausted, invalid JSON after one retry, or failed checks →

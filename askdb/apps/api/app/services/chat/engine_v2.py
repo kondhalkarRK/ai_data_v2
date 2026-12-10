@@ -256,7 +256,10 @@ def compile_v2(plan: QuestionPlan, question: str, catalog: Catalog) -> V2Compile
     if spec.analysis == "growth_contribution":
         # "compared to the previous quarter" counts back from the period itself: last
         # quarter's previous quarter is the one before it, so a named "last" period is kept.
-        if _PREVIOUS_YEAR.search(question):
+        if plan.compare_to in {"previous_period", "previous_year"}:
+            # The AI plan names the comparison base itself; the wording is not re-read.
+            spec = spec.model_copy(update={"compare_to": plan.compare_to})
+        elif _PREVIOUS_YEAR.search(question):
             spec = spec.model_copy(update={"compare_to": "previous_year"})
         elif _PREVIOUS_PERIOD.search(_strip_window_words(question)):
             spec = spec.model_copy(update={"compare_to": "previous_period"})

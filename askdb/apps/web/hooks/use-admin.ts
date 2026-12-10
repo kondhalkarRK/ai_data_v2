@@ -235,6 +235,15 @@ export interface ChatQuality {
   latencyMs: { p50: number | null; p95: number | null };
   review: ChatQualityItem[];
   repeatedClarifications: Array<{ question: string; times: number; verifiedEntry: string }>;
+  /** Thumbs-up answers whose plan can be locked (paste lockedEntry into verified_questions.yaml). */
+  lockCandidates?: Array<{
+    responseId: string;
+    question: string;
+    readAs: string | null;
+    aiPlanned: boolean;
+    plan: Record<string, unknown>;
+    lockedEntry: string;
+  }>;
   truncated: boolean;
 }
 

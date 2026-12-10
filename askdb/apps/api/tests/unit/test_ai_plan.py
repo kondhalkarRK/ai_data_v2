@@ -372,7 +372,7 @@ def test_exclusion_is_refused(catalog: Catalog, snapshot: Any) -> None:
     assert any("excluding" in e for e in built.errors)
 
 
-def test_period_parser_wins_and_invented_years_are_refused() -> None:
+def test_period_parser_fills_a_missing_period_and_invented_years_are_refused() -> None:
     parsed, err = _period(AiPeriod(type="none"), "revenue for q1 2026", None, date(2026, 6, 30))
     assert err is None and parsed is not None and parsed.start == date(2026, 1, 1)
 
@@ -391,6 +391,237 @@ def test_period_parser_wins_and_invented_years_are_refused() -> None:
 
     _, err = _period(AiPeriod(type="relative", relative="last_decade"), "x", None, None)
     assert err is not None
+
+
+def test_ai_period_is_kept_and_the_parser_only_checks_it() -> None:
+    # The AI's reading is the answer's period; the parser no longer overrides it.
+    chosen, err = _period(
+        AiPeriod(type="relative", relative="this_quarter"),
+        "revenue this quarter vs last quarter",
+        None,
+        None,
+    )
+    assert err is None and chosen is not None and chosen.relative == "this_quarter"
+    # A fiscal year the user named allows its calendar years ("FY2025" = Apr 2024 - Mar 2025).
+    fy, err = _period(
+        AiPeriod(type="range", start="2024-04-01", end="2025-03-31"),
+        "units for SUVs vs sedans by quarter in FY2025",
+        None,
+        date(2026, 6, 30),
+    )
+    assert err is None and fy is not None and fy.start == date(2024, 4, 1)
+
+
+def test_several_named_periods_need_a_covering_time_split(catalog: Catalog, snapshot: Any) -> None:
+    q1 = "How did revenue this quarter compare with last quarter?"
+    one_quarter = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["quarter"],
+            "analysis": "trend",
+            "period": {"type": "relative", "relative": "last_quarter"},
+        },
+        q1,
+        catalog,
+        snapshot,
+    )
+    assert {p.relative for p in one_quarter.period_conflict} == {"last_quarter", "this_quarter"}
+    covering = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["quarter"],
+            "analysis": "period_growth",
+            "period": {"type": "relative", "relative": "last_n_months", "count": 6},
+        },
+        q1,
+        catalog,
+        snapshot,
+    )
+    assert covering.period_conflict == [] and "quarter" in covering.plan.dimensions
+
+    q2 = (
+        "Which region contributed the highest share of total revenue last quarter, and how "
+        "has its share changed over the last 4 quarters?"
+    )
+    share = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["region", "quarter"],
+            "analysis": "contribution",
+            "period": {"type": "relative", "relative": "last_n_months", "count": 12},
+        },
+        q2,
+        catalog,
+        snapshot,
+    )
+    assert share.period_conflict == []
+    sql = compile_v2(share.plan, q2, catalog).sql or ""
+    assert "PARTITION BY quarter" in sql  # share within each quarter
+
+
+def test_one_named_period_must_match() -> None:
+    assert ai_plan.period_conflict(None, [], "revenue by make", None) == []
+    named = ai_plan.named_periods("revenue last quarter", None)
+    assert ai_plan.period_conflict(named[0], [], "revenue last quarter", None) == []
+    wrong = ai_plan.Period("last month", relative="last_month")
+    assert ai_plan.period_conflict(wrong, [], "revenue last quarter", None)
+
+
+def test_unsupported_offers_the_rules_reading_instead_of_answering_over_the_ai(
+    catalog: Catalog, snapshot: Any
+) -> None:
+    rules = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["region"],
+            "analysis": "contribution",
+            "period": {"type": "relative", "relative": "last_quarter"},
+        },
+        "revenue share by region last quarter",
+        catalog,
+        snapshot,
+    ).plan
+    clar = ai_plan.unsupported_clarification("two analyses at once", rules, "share last quarter")
+    assert clar is not None and "two analyses at once" in clar.message
+    assert clar.options and "region" in clar.options[0].lower()
+
+
+def test_compare_with_previous_period_answers_both_quarters(
+    catalog: Catalog, snapshot: Any
+) -> None:
+    q = "How did revenue this quarter compare with last quarter?"
+    built = _build(
+        {
+            "metric": "revenue",
+            "analysis": "basic",
+            "period": {"type": "relative", "relative": "this_quarter"},
+            "compare": "previous_period",
+        },
+        q,
+        catalog,
+        snapshot,
+    )
+    assert not built.errors and built.period_conflict == []
+    assert built.plan.compare_to == "previous_period" and built.plan.dimensions == []
+    compiled = compile_v2(built.plan, q, catalog)
+    assert compiled.sql and "current_revenue" in compiled.sql and "previous_revenue" in compiled.sql
+    assert compiled.spec.compare_to == "previous_period"
+    # The comparison survives the follow-up memory format.
+    assert plan_state(built.plan)["compareTo"] == "previous_period"
+
+
+def test_compare_needs_a_period(catalog: Catalog, snapshot: Any) -> None:
+    built = _build(
+        {"metric": "revenue", "analysis": "basic", "compare": "previous_period"},
+        "revenue vs the previous period",
+        catalog,
+        snapshot,
+    )
+    assert any("compare needs" in e for e in built.errors)
+
+
+def test_question_parts_find_a_second_ask() -> None:
+    parts = ai_plan.question_parts(
+        "Which region contributed the highest share of total revenue last quarter, and how "
+        "has its share changed over the last 4 quarters?"
+    )
+    assert len(parts) == 2 and parts[1].lower().startswith("how has")
+    assert len(ai_plan.question_parts("Compare SUVs and sedans by quarter")) == 1
+    assert len(ai_plan.question_parts("Which make and model sold the most")) == 1
+
+
+def test_then_step_inherits_and_builds(catalog: Catalog, snapshot: Any) -> None:
+    q = "Which 3 makes grew revenue the fastest in the last 6 months, and which dealers drove it?"
+    out = AiPlanOut.model_validate(
+        {
+            "metric": "revenue",
+            "dimensions": ["make"],
+            "analysis": "growth_ranking",
+            "limit": 3,
+            "period": {"type": "relative", "relative": "last_n_months", "count": 6},
+            "then": {"dimensions": ["dealer"], "analysis": "growth_ranking", "limit": 5},
+        }
+    )
+    first = _build(out.model_dump(), q, catalog, snapshot).plan
+    second, dim, errors = ai_plan._second_step(
+        out,
+        first,
+        industry=A,
+        question=q,
+        catalog=catalog,
+        snapshot=snapshot,
+        resolution=snapshot.resolve(q),
+        data_as_of=date(2026, 6, 30),
+        rules_metric=None,
+    )
+    assert errors == [] and dim == "make"
+    assert second.plan.metric == "revenue" and second.plan.period.count == 6
+    assert second.plan.limit == 5 and "dealer" in second.plan.dimensions
+
+
+def test_then_step_needs_a_ranked_first_step(catalog: Catalog, snapshot: Any) -> None:
+    out = AiPlanOut.model_validate(
+        {
+            "metric": "revenue",
+            "dimensions": ["month"],
+            "analysis": "trend",
+            "then": {"dimensions": ["dealer"]},
+        }
+    )
+    first = _build(out.model_dump(), "revenue by month, and which dealers", catalog, snapshot).plan
+    _, _, errors = ai_plan._second_step(
+        out,
+        first,
+        industry=A,
+        question="x",
+        catalog=catalog,
+        snapshot=snapshot,
+        resolution=None,
+        data_as_of=None,
+        rules_metric=None,
+    )
+    assert errors
+
+
+def test_relative_period_synonyms_are_accepted() -> None:
+    p, err = _period(AiPeriod(type="relative", relative="this_year"), "units", None, None)
+    assert err is None and p is not None and p.relative == "ytd"
+    p, err = _period(AiPeriod(type="relative", relative="previous_quarter"), "units", None, None)
+    assert err is None and p is not None and p.relative == "last_quarter"
+
+
+def test_last_n_quarters_is_a_period_not_a_ranking_size() -> None:
+    assert ai_plan._COUNT.search("how has it changed over the last 4 quarters") is None
+    assert ai_plan._COUNT.search("top 5 dealers") is not None
+
+
+def test_share_step_keeps_every_value(catalog: Catalog, snapshot: Any) -> None:
+    share = _build(
+        {
+            "metric": "revenue",
+            "dimensions": ["quarter", "region"],
+            "analysis": "contribution",
+            "period": {"type": "relative", "relative": "last_n_months", "count": 12},
+        },
+        "region share by quarter",
+        catalog,
+        snapshot,
+    ).plan
+    assert ai_plan.step_filter_keeps_all(share, "region")
+    growth = _build(
+        {"metric": "revenue", "dimensions": ["dealer"], "analysis": "growth_ranking"},
+        "dealer growth last 6 months",
+        catalog,
+        snapshot,
+    ).plan
+    assert not ai_plan.step_filter_keeps_all(growth, "make")
+
+
+def test_spell_check_keeps_real_words() -> None:
+    from app.services.chat.spell import correct_question
+
+    assert correct_question("how has its share changed").corrections == []
+    assert correct_question("perfomance of dealers").text == "performance of dealers"
 
 
 def test_value_candidates_find_misspellings(snapshot: Any) -> None:

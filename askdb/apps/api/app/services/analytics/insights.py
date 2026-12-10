@@ -476,6 +476,12 @@ def _growth_contribution(ctx: InsightContext) -> Narration | None:
     summary = f"{ctx.metric_label} {verb} {f.delta(total_change)}"
     summary += f" ({change_pct:+.1%})" if change_pct is not None else ""
     summary += f", comparing {q.date_label}." if q.date_label else "."
+    if not q.category_columns:
+        # A total compared period with period: the two values are the story.
+        return Narration(
+            summary=summary,
+            highlights=[f"Current: {f.value(current)}; previous: {f.value(previous)}."],
+        )
     gainers = sorted((r for r in rows if r[1] > 0), key=lambda r: r[1], reverse=True)
     losers = sorted((r for r in rows if r[1] < 0), key=lambda r: r[1])
     highlights: list[str] = []

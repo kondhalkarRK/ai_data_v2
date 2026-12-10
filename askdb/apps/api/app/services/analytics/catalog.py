@@ -370,10 +370,12 @@ ANALYSES: tuple[AnalysisDef, ...] = (
         "growth_contribution",
         "Growth contribution",
         "Growth",
-        "Which values drove the change between the selected period and the one before it.",
-        "One business dimension, no time dimension; a total-type metric.",
+        "The change between the selected period and the one before it (or a year earlier), "
+        "and which values drove it.",
+        "Optionally one business dimension (none = the total); no time dimension; a "
+        "total-type metric.",
         time="forbidden",
-        min_categories=1,
+        min_categories=0,
         max_categories=1,
         max_dimensions=1,
         additive_only=True,

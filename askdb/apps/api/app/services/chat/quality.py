@@ -12,6 +12,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import yaml
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,6 +61,15 @@ def verified_entry(question: str) -> str:
     return f'  - question: "{text}"\n    reads_as: ""  # how it should be read'
 
 
+def locked_entry(question: str, plan: dict[str, Any]) -> str:
+    """A ``verified_questions.yaml`` entry that locks a confirmed plan for this question."""
+    text = " ".join(question.split()).replace('"', "'")
+    keep = {k: v for k, v in plan.items() if k not in {"resultDimension", "resultValues"}}
+    body = yaml.safe_dump({"plan": keep}, sort_keys=True, allow_unicode=True, width=120)
+    indented = "\n".join(f"    {line}" for line in body.rstrip().splitlines())
+    return f'  - question: "{text}"\n{indented}'
+
+
 async def quality_report(session: AsyncSession, industry: Industry, *, days: int = 7) -> dict[str, Any]:
     since = datetime.now(UTC) - timedelta(days=days)
     rows = (
@@ -82,6 +92,8 @@ async def quality_report(session: AsyncSession, industry: Industry, *, days: int
     verified_used = 0
     review: list[dict[str, Any]] = []
     seen: set[Any] = set()
+    lock_candidates: list[dict[str, Any]] = []
+    lock_seen: set[str] = set()
 
     for history, rating in rows:
         if history.id not in seen:  # several users may rate one answer; count it once
@@ -102,6 +114,31 @@ async def quality_report(session: AsyncSession, industry: Industry, *, days: int
         if rating is None:
             continue
         ratings[rating.rating] += 1
+        if rating.rating == "up":
+            # Confirmed answers that aren't locked yet: lock their plan so they never drift.
+            breakdown = history.trust_breakdown or {}
+            plan = breakdown.get("queryState")
+            key = normalize(history.question)
+            if (
+                isinstance(plan, dict)
+                and plan.get("metric")
+                and history.sql_text
+                and not breakdown.get("verified")
+                and key not in lock_seen
+                and len(lock_candidates) < 50
+            ):
+                lock_seen.add(key)
+                lock_candidates.append(
+                    {
+                        "responseId": str(history.id),
+                        "question": history.question,
+                        "readAs": breakdown.get("readAs"),
+                        "aiPlanned": bool((breakdown.get("aiPlan") or {}).get("status") == "planned"),
+                        "plan": plan,
+                        "lockedEntry": locked_entry(history.question, plan),
+                    }
+                )
+            continue
         if rating.rating != "down":
             continue
         reasons[rating.reason or "unspecified"] += 1
@@ -157,5 +194,7 @@ async def quality_report(session: AsyncSession, industry: Industry, *, days: int
         "latencyMs": {"p50": _percentile(latencies, 0.5), "p95": _percentile(latencies, 0.95)},
         "review": review,
         "repeatedClarifications": repeated,
+        # Thumbs-up answers: paste the entry into verified_questions.yaml to lock the plan.
+        "lockCandidates": lock_candidates,
         "truncated": len(rows) >= _MAX_ROWS,
     }
