@@ -60,3 +60,25 @@ describe("chat SSE batching", () => {
     expect(message.chart?.series).toEqual(["mg_revenue", "kia_revenue"]);
   });
 });
+
+describe("chat live status line", () => {
+  it("shows the latest step, keeps a trail without repeats, and clears when the answer arrives", () => {
+    let message: ChatMessage = { id: "a2", role: "assistant", narrative: "" };
+    message = applyChatSseEvent(message, "status", { phase: "understanding", text: "Reading your message…" });
+    const started = message.status?.startedAt;
+    message = applyChatSseEvent(message, "status", { phase: "understanding", text: "Reading your question…" });
+    message = applyChatSseEvent(message, "status", { phase: "understanding", text: "Reading your question…" });
+    message = applyChatSseEvent(message, "status", { phase: "fetching", text: "Running the query on your data…" });
+    expect(message.status?.current.text).toBe("Running the query on your data…");
+    expect(message.status?.startedAt).toBe(started);
+    expect(message.status?.trail.map((line) => line.text)).toEqual([
+      "Reading your message…",
+      "Reading your question…",
+      "Running the query on your data…",
+    ]);
+    message = applyChatSseEvent(message, "status", { phase: "x", text: "  " });
+    expect(message.status?.trail).toHaveLength(3);
+    message = applyChatSseEvent(message, "done", { historyId: "h2", latencyMs: 10 });
+    expect(message.status).toBeNull();
+  });
+});

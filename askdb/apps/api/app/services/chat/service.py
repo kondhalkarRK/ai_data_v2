@@ -111,6 +111,7 @@ from app.services.chat.non_data_handlers import (
     no_documents_reply,
 )
 from app.services.chat.pipeline import TurnPlan, plan_turn, turn_from_plan
+from app.services.chat.plan_cache import cached_plan, plan_stamp
 from app.services.chat.pre_plan import early_route, plan_with_rewrites, run_pre_plan
 from app.services.chat.profiler import PROFILER, QueryProfile
 from app.services.chat.query_cache import QUERY_CACHE, CachedAnswer
@@ -305,6 +306,14 @@ def _citation_payload(citation: Any) -> dict[str, Any]:
         "confidence": getattr(citation, "confidence", None),
         "collection": getattr(citation, "collection", None),
     }
+
+
+def _status(phase: str, text: str) -> str:
+    """One line for the chat's live status: what is really happening now, in plain words.
+
+    Phases: understanding, checking, fetching, verifying, writing.
+    """
+    return _sse("status", {"phase": phase, "text": text})
 
 
 def _progress(
@@ -555,6 +564,7 @@ class ChatService:
         completed_steps: list[str] = ["question"]
 
         yield _sse("stage", {"stage": "accepted", "historyId": str(history_id)})
+        yield _status("understanding", "Reading your message…")
         yield _progress("rewrite", completed_steps)
 
         conversation = await self._ensure_conversation(conversation_id, question)
@@ -1184,6 +1194,7 @@ class ChatService:
         allow_ai_sql = self._settings.chat_ai_sql_enabled or ai_mode != "primary"
         ai_notes: list[str] = []  # told with the answer (step 1's result, uncovered parts)
         ai_args_rules_plan: QuestionPlan | None = None  # the keyword reading, for "Did you mean"
+        plan_cache_used = False  # an earlier AI reading of this exact question was reused
         # A plan confirmed for this exact question (verified_questions.yaml, `plan:`): the same
         # answer every time, no AI call, no re-reading. Ignored if the pack no longer compiles it.
         locked_state = None if prior_state else verified_plan(self._industry, question)
@@ -1264,13 +1275,40 @@ class ChatService:
                         scope=self._cache_scope(),
                     )
                 )
-                if hit is not None and hit.plan_state:
-                    # Answered before: reuse that plan (the cache check below answers it) and
-                    # spend no tokens.
+                reused_state = hit.plan_state if hit is not None and hit.plan_state else None
+                if reused_state is None and hit is None and not turn.contextual:
+                    # Plan cache: the AI read this exact question before (an earlier day, or
+                    # before a data refresh). Reuse that reading; the SQL runs on fresh data.
+                    try:
+                        reused_state = await cached_plan(
+                            self._app,
+                            self._industry,
+                            question,
+                            stamp=plan_stamp(self._industry),
+                            days=self._settings.chat_plan_cache_days,
+                        )
+                    except Exception:
+                        logger.warning("plan cache lookup failed", exc_info=True)
+                        reused_state = None
+                    if reused_state is not None:
+                        reused = state_to_plan(self._industry, reused_state)
+                        if compile_v2(reused, question, ai_catalog).sql:
+                            plan_cache_used = True
+                            profile.route_source = "plan_cache"
+                            logger.info("chat_plan_cache_hit question=%r", question[:180])
+                            yield _status(
+                                "understanding",
+                                "Using the reading of this same question from earlier…",
+                            )
+                        else:
+                            reused_state = None
+                if reused_state is not None:
+                    # Read before: reuse that plan and spend no tokens (the answer cache below
+                    # serves the rows when they are still fresh).
                     turn = turn_from_plan(
                         self._industry,
                         question,
-                        state_to_plan(self._industry, hit.plan_state),
+                        state_to_plan(self._industry, reused_state),
                         pack=semantic_pack,
                         allowed_schema=allowed_schema,
                         resolution=turn.resolution,
@@ -1278,7 +1316,29 @@ class ChatService:
                     ai_cached_plan = True
                 elif hit is None:
                     yield _sse("stage", {"stage": "ai_plan"})
-                    ai_outcome = await plan_with_ai(**ai_args, data_as_of=as_of)
+                    yield _status("understanding", "Reading your question…")
+                    status_queue: asyncio.Queue[str] = asyncio.Queue()
+                    ai_task = asyncio.create_task(
+                        plan_with_ai(
+                            **ai_args, data_as_of=as_of, on_status=status_queue.put_nowait
+                        )
+                    )
+                    try:
+                        while not ai_task.done():
+                            getter = asyncio.ensure_future(status_queue.get())
+                            done, _ = await asyncio.wait(
+                                {ai_task, getter}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if getter in done:
+                                yield _status("checking", getter.result())
+                            else:
+                                getter.cancel()
+                        while not status_queue.empty():
+                            yield _status("checking", status_queue.get_nowait())
+                        ai_outcome = ai_task.result()
+                    finally:
+                        if not ai_task.done():
+                            ai_task.cancel()
                     timings.llm_generation_ms += ai_outcome.latency_ms
                     profile.llm_calls += ai_outcome.attempts
                     await record_reply(
@@ -1294,9 +1354,22 @@ class ChatService:
                     if ai_outcome.status == "planned" and ai_outcome.plan is not None:
                         answer_plan = ai_outcome.plan
                         ai_notes.extend(ai_outcome.notes)
+                        yield _status(
+                            "checking",
+                            "Checking my reading: "
+                            f"{ai_outcome.reading or interpretation(ai_outcome.plan)}…",
+                        )
                         if ai_outcome.first_step is not None and ai_outcome.first_step_dimension:
                             # Two steps: run step 1, then step 2 on step 1's top items.
                             yield _sse("stage", {"stage": "first_step"})
+                            first_n = ai_outcome.first_step.limit
+                            what = ai_outcome.first_step_dimension.replace("_", " ")
+                            yield _status(
+                                "fetching",
+                                f"Step 1 of 2: finding the top {first_n} {what}s…"
+                                if first_n and first_n > 1
+                                else f"Step 1 of 2: finding the top {what}…",
+                            )
                             answer_plan, step_note = await self._run_first_step(
                                 ai_outcome.first_step,
                                 ai_outcome.first_step_dimension,
@@ -1622,6 +1695,7 @@ class ChatService:
                 scope=self._cache_scope(),
             )
         if cached is not None:
+            yield _status("fetching", "Found this answer from earlier today…")
             profile.cache_hit = True
             profile.path = cached.path
             profile.sql = cached.sql
@@ -2077,6 +2151,12 @@ class ChatService:
             if "repair" not in completed_steps:
                 completed_steps.append("repair")
             yield _progress("execute", completed_steps, slow=maybe_slow())
+            yield _status(
+                "fetching",
+                "Step 2 of 2: running the query on your data…"
+                if ai_outcome is not None and ai_outcome.first_step is not None
+                else "Running the query on your data…",
+            )
 
             if plan is not None:
                 ok_scope, scope_reason = revalidate_plan_for_scope(
@@ -2256,7 +2336,9 @@ class ChatService:
         ) and not (top_n and len(rows) >= top_n)
         # Checks on the result itself (partial periods, shares over 100%, new items, a
         # one-row ranking): said with the answer, never hidden.
+        yield _status("verifying", "Checking the result…")
         checked = result_checks(plan, columns, rows, data_as_of)
+        yield _status("writing", "Writing the answer…")
         if checked:
             logger.info("chat_result_checks question=%r notes=%s", question[:180], checked)
             narrative = f"{narrative} {' '.join(checked)}".strip()
@@ -2373,9 +2455,21 @@ class ChatService:
             "readAs": reinterpreted,
             "aiPaused": bool(self._ai_paused_until),
             "aiPlan": (
-                {"mode": ai_mode, "cached": True}
+                {"mode": ai_mode, "cached": True, "planCache": plan_cache_used}
                 if ai_cached_plan
                 else {"mode": ai_mode, **ai_outcome.trace()} if ai_outcome is not None else None
+            ),
+            # Plan cache: may a later ask of this exact question reuse this reading?
+            "planStamp": plan_stamp(self._industry),
+            "planReusable": bool(
+                (ai_cached_plan or (ai_outcome is not None and ai_outcome.status == "planned"))
+                and not turn.contextual
+                and not (ai_outcome is not None and ai_outcome.first_step is not None)
+                and not (ai_outcome is not None and ai_outcome.notes)
+                and not ai_generated
+                and engine_used == "v2"
+                and sql_text
+                and path not in {"clarification", "fallback"}
             ),
         }
         history.latency_ms = latency_ms

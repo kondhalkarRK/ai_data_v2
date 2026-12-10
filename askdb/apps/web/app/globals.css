@@ -1160,3 +1160,17 @@
 /* Keep labels readable on filled charts across themes. */
 .executive-cockpit svg[data-chart] text { font-family: inherit; }
 @media print { .executive-cockpit [data-chart-grow], .executive-cockpit [data-chart-line], .executive-cockpit [data-chart-reveal] { animation: none !important; clip-path: none !important; opacity: 1 !important; } }
+
+/* AI Chat live status line: a soft shimmer over the current step's text. */
+.live-status-text {
+  background: linear-gradient(90deg, hsl(var(--foreground)) 40%, hsl(var(--ai)) 50%, hsl(var(--foreground)) 60%);
+  background-size: 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: live-status-shimmer 2.2s linear infinite;
+}
+@keyframes live-status-shimmer { from { background-position: 100% 0; } to { background-position: -150% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .live-status-text { animation: none; background: none; color: hsl(var(--foreground)); }
+}

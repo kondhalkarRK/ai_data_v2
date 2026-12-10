@@ -789,6 +789,8 @@ and check it, they never overrule it. `CHAT_AI_PLAN` now defaults to `primary`.
 | 5. Catch wrong-looking results | Partial first/last period, shares over 100%, items with no earlier value, a one-row ranking: said with the answer. | `result_checks.py` |
 | 6. Visible and fixable | Every answer says "I read this as …"; AI answers offer the keyword reading and close alternatives as "Did you mean" chips. Thumbs-up answers appear on Admin → Chat quality as lock candidates; a pasted `plan:` entry in `verified_questions.yaml` locks the exact plan (0 tokens, same answer every time). `scripts/nightly_chat_check.py` runs the golden set and flags regressions against the previous night. | service, `quality.py`, `chat_vocabulary.verified_plan` |
 
+| 7. Plan cache and live status | Plan cache (`plan_cache.py`, `CHAT_PLAN_CACHE_DAYS`=30): an AI reading of the exact same standalone question is reused from query history across days and data refreshes (SQL reruns on fresh data); dropped on pack/prompt change (`AI_PLAN_VERSION` + pack hash), thumbs-down, follow-ups, two-step plans or unanswered parts. Live status: `status` SSE events at real steps (reading, AI retry, checking the reading, step 1/2, query, result checks, writing), shown as one shimmering line with a timer after 5 s, a "taking longer" note after 15 s and "Show steps". | `plan_cache.py`, service `_status`, web `live-status.tsx` |
+
 Live checks (Gemini, real data to 2026-11-23): this quarter vs last quarter; region share last
 quarter and over 4 quarters; top 3 makes by growth and their dealers; Hyundai YTD vs last year by
 model; top 5 dealers by units; profit margin (refused with the closest answerable reading) all

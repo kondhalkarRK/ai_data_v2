@@ -178,6 +178,10 @@ class Settings(BaseSettings):
     # governed compiler; a question it can't shape is asked back instead. Opt in to allow it
     # (always labelled "AI-generated").
     chat_ai_sql_enabled: bool = False
+    # Plan cache: an AI reading of the exact same question is reused for this many days (the
+    # SQL still runs on fresh data). Dropped when the pack or prompt changes, or on thumbs-down.
+    # 0 turns it off.
+    chat_plan_cache_days: int = Field(default=30, ge=0, le=365)
     # Let the LLM rephrase a question into governed vocabulary before asking the user.
     nlq_llm_interpretation: bool = True
     # Entity Catalog refresh in the background at startup (best effort, per industry).

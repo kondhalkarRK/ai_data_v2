@@ -18,6 +18,7 @@ import logging
 import re
 import time
 import typing
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Any, Literal
@@ -225,6 +226,10 @@ class AiPlanOut(BaseModel):
     def _then(cls, value: Any) -> Any:
         return value if isinstance(value, dict) and value else None
 
+
+# Bump when the prompt or the plan format changes meaning: saved readings (plan cache) made
+# under an older version are then read again by the AI instead of reused.
+AI_PLAN_VERSION = "2026-12-10"
 
 _SCHEMA_HINT = {
     "kind": "data | clarify | unsupported",
@@ -1273,8 +1278,12 @@ async def plan_with_ai(
     model_override: str | None = None,
     rules_metric: str | None = None,
     rules_plan: QuestionPlan | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> AiPlanOutcome:
-    """One AI call (plus at most one retry with the errors) -> a checked, compilable plan."""
+    """One AI call (plus at most one retry with the errors) -> a checked, compilable plan.
+
+    ``on_status`` hears what is happening in plain words (for the chat's live status line).
+    """
     started = time.perf_counter()
     as_of = _as_date(data_as_of)
     candidates = value_candidates(question, snapshot, resolution)
@@ -1292,6 +1301,8 @@ async def plan_with_ai(
     feedback = ""
     for attempt in range(2):
         outcome.attempts = attempt + 1
+        if attempt and on_status is not None:
+            on_status("Double-checking my reading against your question…")
         result = await complete_text(
             settings=settings,
             system=system,

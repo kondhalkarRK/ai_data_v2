@@ -17,6 +17,21 @@ export function applyChatSseEvent(
   switch (eventName) {
     case "progress":
       return { ...message, progress: data as unknown as ProgressState };
+    case "status": {
+      const text = String(data.text ?? "").trim();
+      if (!text) return message;
+      const line = { phase: String(data.phase ?? ""), text, at: Date.now() };
+      const prior = message.status;
+      const trail = prior?.trail ?? [];
+      return {
+        ...message,
+        status: {
+          current: line,
+          startedAt: prior?.startedAt ?? line.at,
+          trail: trail.some((item) => item.text === text) ? trail : [...trail, line],
+        },
+      };
+    }
     case "stage":
       return {
         ...message,
@@ -45,7 +60,7 @@ export function applyChatSseEvent(
       return {
         ...message,
         meta: data as unknown as ResponseMeta,
-        progress: null,
+        progress: null, status: null,
         ...(data.route ? { route: String(data.route) } : {}),
       };
     case "token":
@@ -60,7 +75,7 @@ export function applyChatSseEvent(
         clarificationTitle: data.title ? String(data.title) : undefined,
         clarificationKind: data.kind ? String(data.kind) : undefined,
         options: (data.options as string[]) ?? [],
-        progress: null,
+        progress: null, status: null,
       };
     case "followups":
       return {
@@ -82,7 +97,7 @@ export function applyChatSseEvent(
       };
     }
     case "cancelled":
-      return { ...message, cancelled: true, narrative: "Cancelled.", progress: null };
+      return { ...message, cancelled: true, narrative: "Cancelled.", progress: null, status: null };
     case "error": {
       const failure: FailurePayload = {
         category: data.category ? String(data.category) : undefined,
@@ -96,7 +111,7 @@ export function applyChatSseEvent(
         ...message,
         error: String(data.message ?? data.reason ?? "Chat failed"),
         failure,
-        progress: null,
+        progress: null, status: null,
         sql: failure.sql || message.sql,
       };
     }
@@ -106,7 +121,7 @@ export function applyChatSseEvent(
         complete: true,
         latencyMs: Number(data.latencyMs ?? message.latencyMs ?? 0),
         historyId: String(data.historyId ?? message.historyId ?? ""),
-        progress: null,
+        progress: null, status: null,
       };
     default:
       return message;

@@ -4,6 +4,7 @@ import * as React from "react";
 
 import { ActionToolbar, type ActionKey } from "@/components/chat/action-toolbar";
 import { ExecutionTimeline } from "@/components/chat/execution-timeline";
+import { LiveStatus } from "@/components/chat/live-status";
 import {
   failureKindFromCategory,
   ResponseErrorState,
@@ -157,8 +158,12 @@ export function ResponseCard({
           className,
         )}
       >
-        <ExecutionTimeline progress={message.progress ?? undefined} />
-        {!message.progress ? (
+        {message.status ? (
+          <LiveStatus status={message.status} />
+        ) : (
+          <ExecutionTimeline progress={message.progress ?? undefined} />
+        )}
+        {!message.progress && !message.status ? (
           <p className="mt-2 text-sm text-muted-foreground">
             Working on your question… this can take up to a minute on the hosted API.
           </p>
@@ -180,9 +185,13 @@ export function ResponseCard({
         className,
       )}
     >
-      {!meta && message.progress ? (
+      {!meta && (message.status || message.progress) ? (
         <div className="border-b border-border/60 px-4 py-3">
-          <ExecutionTimeline progress={message.progress} />
+          {message.status ? (
+            <LiveStatus status={message.status} />
+          ) : (
+            <ExecutionTimeline progress={message.progress ?? undefined} />
+          )}
         </div>
       ) : null}
 

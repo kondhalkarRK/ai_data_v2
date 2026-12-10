@@ -56,6 +56,22 @@ export interface ProgressState {
   message?: string;
 }
 
+/** One live status line: what the chat is really doing now (from `status` events). */
+export interface StatusLine {
+  phase: string;
+  text: string;
+  /** ms epoch when this line arrived. */
+  at: number;
+}
+
+export interface LiveStatus {
+  current: StatusLine;
+  /** ms epoch of the first status of this answer (for the elapsed timer). */
+  startedAt: number;
+  /** Every distinct line so far, oldest first ("Show steps"). */
+  trail: StatusLine[];
+}
+
 export interface FailurePayload {
   category?: string;
   title?: string;
@@ -246,6 +262,7 @@ export interface ChatMessage {
   quotaNotice?: string;
   failure?: FailurePayload;
   progress?: ProgressState | null;
+  status?: LiveStatus | null;
   meta?: ResponseMeta;
   latencyMs?: number;
 }
